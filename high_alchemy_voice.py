@@ -39,7 +39,7 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 DEFAULT_CONFIG = {
     "groq_api_key": "",
-    "hotkey": "ctrl+space",
+    "hotkey": "right alt",
     "cue": "pill",            # "pill" (floating bubble), "glow" (screen-edge bar), "tray" (icon only)
     "sounds": True,
     "engine": "cloud",        # "cloud" or "offline"
@@ -276,7 +276,7 @@ class App:
             self.icon.notify("Key saved. Hold the hotkey and speak!", APP_NAME)
 
     def ask_hotkey(self):
-        hk = simpledialog.askstring(APP_NAME, "Type the hotkey to hold, e.g. ctrl+space, ctrl+alt+h, f9:",
+        hk = simpledialog.askstring(APP_NAME, "Type the key to hold, e.g. right alt, ctrl+space, f9:",
                                     initialvalue=self.cfg["hotkey"], parent=self.root)
         if hk:
             self.set("hotkey", hk.strip().lower())
@@ -299,8 +299,22 @@ class App:
         keyboard.unhook_all()
         keys = self.cfg["hotkey"].split("+")
         trigger, mods = keys[-1], keys[:-1]
-        keyboard.on_press_key(trigger, lambda e: all(keyboard.is_pressed(m) for m in mods) and self.on_down())
-        keyboard.on_release_key(trigger, lambda e: self.on_up())
+        # A single key (like Right Alt) is "swallowed" so other apps never see it:
+        # otherwise Alt would open the app's menu bar and block the paste.
+        solo = not mods
+
+        def on_key(e):
+            # Left and Right Alt share one scan code, so check the name: let other keys through.
+            if solo and (e.name or "").lower() != trigger:
+                return True
+            if e.event_type == keyboard.KEY_DOWN:
+                if all(keyboard.is_pressed(m) for m in mods):
+                    self.on_down()
+            else:
+                self.on_up()
+            return not solo  # False = swallow the key
+
+        keyboard.hook_key(trigger, on_key, suppress=solo)
         for m in mods:
             keyboard.on_release_key(m, lambda e: self.on_up())
 

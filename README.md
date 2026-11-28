@@ -5,7 +5,7 @@ A tiny Windows tray app: **hold a hotkey, speak, let go**, and your words are ty
 ## Use
 1. Run `HighAlchemyVoice.exe`. Your High Alchemy logo (gold nuggets + flask) appears by the clock (click the ^ arrow if hidden).
 2. The first time, it asks for your Groq API key. Paste it in (get one free at console.groq.com > API Keys).
-3. Hold **Ctrl+Space**, speak, let go.
+3. Hold the **Right Alt** key (right of the spacebar), speak, let go.
 
 Status dot on the logo: none = ready, red = listening, blue = writing.
 
