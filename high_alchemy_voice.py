@@ -60,7 +60,8 @@ HOTKEYS = {                       # label shown in Settings -> value saved
 CUES = {"Heartbeat line": "wave", "Glow bar at bottom": "glow", "Logo dot only": "tray"}
 COLOURS = {"Gold": "#f5d90a", "Green": "#36d14a", "Red": "#ff4d5e", "Blue": "#3ca0f0", "White": "#ffffff"}
 LANGS = {"English": "en", "Auto-detect": ""}
-SOUNDS = {"Soft chime": "chime", "Bubble": "bubble", "Click": "click", "Off": "off"}
+SOUNDS = {"Retro chime": "retro", "Level-up sparkle": "sparkle", "Soft chime": "chime",
+          "Bubble": "bubble", "Click": "click", "Off": "off"}
 INSERT_MODES = {"Type it (works everywhere)": "type", "Paste (faster)": "paste"}
 
 # Talk keys that are a single key matched by name (listen only, never blocked).
@@ -81,8 +82,8 @@ DEFAULT_CONFIG = {
     "cue": "wave",
     "wave_colour": "#f5d90a",
     "cue_position": "bottom",     # "bottom" or "top"
-    "sound": "chime",             # chime / bubble / click / off
-    "volume": 0.5,                # 0.0 .. 1.0
+    "sound": "retro",             # retro / sparkle / chime / bubble / click / off
+    "volume": 0.35,               # 0.0 .. 1.0
     "add_space": True,
     "insert": "type",             # "type" (keystrokes, works everywhere) or "paste" (clipboard)
     "language": "en",
@@ -357,6 +358,23 @@ def _fade(n, k):
 def make_sound(kind, start):
     """Soft cue sounds made in memory as 16-bit 44.1 kHz WAV bytes (full scale; volume applied later)."""
     sr = _FADE_SR
+    if kind in ("retro", "sparkle"):   # original chiptune-style arpeggios (soft triangle waves)
+        if kind == "retro":
+            notes = (1046.5, 1318.5, 1568.0) if start else (784.0, 523.25)    # C6 E6 G6 / G5 C5
+            each, amp = 0.045, 0.30
+        else:
+            notes = (1318.5, 1568.0, 1975.5, 2637.0) if start else (1975.5, 1318.5)  # E6 G6 B6 E7
+            each, amp = 0.035, 0.16
+        parts = []
+        for f in notes:
+            n = int(sr * each)
+            t = np.arange(n) / sr
+            tri = (2 / np.pi) * np.arcsin(np.sin(2 * np.pi * f * t))       # triangle wave
+            parts.append(tri * _fade(n, int(sr * 0.006)))
+        sig = np.concatenate(parts)
+        sig = np.convolve(sig, np.ones(6) / 6, mode="same")                # gentle low-pass
+        sig *= _fade(len(sig), int(sr * 0.01))
+        return (sig * amp).astype(np.float32)
     if kind == "chime":            # gentle two notes: rising to start, falling to stop
         parts = []
         for f in ((660, 880) if start else (880, 660)):
@@ -435,8 +453,8 @@ def set_autostart(on):
 
 # ---------------------------------------------------------------- on-screen cue
 class Overlay:
-    """Small floating panel with a live heartbeat line. Runs on the Tk thread."""
-    W, H = 300, 64
+    """Tiny see-through indicator: a live heartbeat line and a status dot. Runs on the Tk thread."""
+    W, H = 180, 28
 
     def __init__(self, root, app):
         self.root, self.app = root, app
@@ -499,39 +517,39 @@ class Overlay:
             else:
                 c.configure(bg="#3ca0f0")
         else:
+            # No background at all: only the dot and the line float on screen. Each gets a thin
+            # dark shadow so it stays visible on white pages as well as dark ones.
             W, H = self.W, self.H
-            r = H // 2
-            # rounded dark capsule
-            c.create_oval(0, 0, H, H, fill="#1d1d24", outline="")
-            c.create_oval(W - H, 0, W, H, fill="#1d1d24", outline="")
-            c.create_rectangle(r, 0, W - r, H, fill="#1d1d24", outline="")
-            # logo-ish status dot
+            mid = H // 2
+            shadow = "#141418"
             blink = self.tick % 16 < 10
             dot = "#ff4d5e" if self.state == "rec" else "#3ca0f0"
             if self.state == "rec" and not blink:
-                dot = "#7a2a33"
-            c.create_oval(18, r - 7, 32, r + 7, fill=dot, outline="")
-            x0, x1, mid = 44, W - 22, r
+                dot = "#8a2e38"
+            c.create_oval(3, mid - 4, 12, mid + 5, fill=shadow, outline="")       # shadow
+            c.create_oval(2, mid - 5, 11, mid + 4, fill=dot, outline=shadow)
+            x0, x1 = 18, W - 3
             if self.state == "rec":
-                levels = list(self.app.rec.levels)[-70:]
+                levels = list(self.app.rec.levels)[-50:]
                 n = len(levels)
                 pts = []
                 for i, lv in enumerate(levels):
                     x = x0 + (x1 - x0) * i / max(1, n - 1)
-                    amp = min(1.0, lv * 7) * (H / 2 - 8)
-                    sign = 1 if i % 2 else -1
-                    pts += [x, mid + sign * amp]
-                if len(pts) >= 4:
-                    c.create_line(*pts, fill=cfg["wave_colour"], width=2, smooth=False)
+                    amp = min(1.0, lv * 7) * (H / 2 - 4)
+                    pts += [x, mid + (amp if i % 2 else -amp)]
+                colour = cfg["wave_colour"]
             else:
                 # "writing" - a gentle travelling pulse
                 pts = []
-                for i in range(60):
-                    x = x0 + (x1 - x0) * i / 59
-                    d = abs(i - (self.tick * 2) % 60)
-                    amp = max(0, 14 - d * 3)
+                for i in range(40):
+                    x = x0 + (x1 - x0) * i / 39
+                    d = abs(i - (self.tick * 1.5) % 40)
+                    amp = max(0.0, 9 - d * 2.5)
                     pts += [x, mid + (amp if i % 2 else -amp)]
-                c.create_line(*pts, fill="#3ca0f0", width=2)
+                colour = "#3ca0f0"
+            if len(pts) >= 4:
+                c.create_line(*[p + 1 for p in pts], fill=shadow, width=2)   # 1 px offset shadow
+                c.create_line(*pts, fill=colour, width=2)
         self.root.after(33, self._animate)
 
     def hide(self):
