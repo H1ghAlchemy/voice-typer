@@ -61,6 +61,7 @@ CUES = {"Heartbeat line": "wave", "Glow bar at bottom": "glow", "Logo dot only":
 COLOURS = {"Gold": "#f5d90a", "Green": "#36d14a", "Red": "#ff4d5e", "Blue": "#3ca0f0", "White": "#ffffff"}
 LANGS = {"English": "en", "Auto-detect": ""}
 SOUNDS = {"Soft chime": "chime", "Bubble": "bubble", "Click": "click", "Off": "off"}
+INSERT_MODES = {"Type it (works everywhere)": "type", "Paste (faster)": "paste"}
 
 # Talk keys that are a single key matched by name (listen only, never blocked).
 # Left/Right Alt share a scan code, so the name tells them apart. Fn has no name; on
@@ -83,6 +84,7 @@ DEFAULT_CONFIG = {
     "sound": "chime",             # chime / bubble / click / off
     "volume": 0.5,                # 0.0 .. 1.0
     "add_space": True,
+    "insert": "type",             # "type" (keystrokes, works everywhere) or "paste" (clipboard)
     "language": "en",
     "engine": "cloud",
     "offline_model": "base.en",
@@ -252,8 +254,66 @@ def test_groq_key(key):
         return False, f"Could not reach Groq: {e}"[:120]
 
 
-def paste_text(text, target=None):
-    """Paste text into `target`, the window you were typing in when you pressed the talk key."""
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", ctypes.c_ushort), ("wScan", ctypes.c_ushort), ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _MOUSEINPUT(ctypes.Structure):          # only here so the union has the right size
+    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long), ("mouseData", ctypes.c_ulong),
+                ("dwFlags", ctypes.c_ulong), ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _INPUT(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [("ki", _KEYBDINPUT), ("mi", _MOUSEINPUT)]
+    _anonymous_ = ("u",)
+    _fields_ = [("type", ctypes.c_ulong), ("u", _U)]
+
+
+def type_unicode(text):
+    """Type text as real keystrokes (no clipboard). Works in apps that ignore pasting."""
+    text = " ".join(text.splitlines())         # never press Enter (it could send a chat message)
+    units = text.encode("utf-16-le")
+    codes = [int.from_bytes(units[i:i + 2], "little") for i in range(0, len(units), 2)]
+    KEYUP, UNICODE = 0x0002, 0x0004
+    for i in range(0, len(codes), 10):        # small batches so slow apps keep up
+        batch = []
+        for c in codes[i:i + 10]:
+            for flags in (UNICODE, UNICODE | KEYUP):
+                inp = _INPUT(type=1)              # INPUT_KEYBOARD
+                inp.ki = _KEYBDINPUT(0, c, flags, 0, 0)
+                batch.append(inp)
+        arr = (_INPUT * len(batch))(*batch)
+        ctypes.windll.user32.SendInput(len(batch), arr, ctypes.sizeof(_INPUT))
+        time.sleep(0.01)
+
+
+def _is_own_window(hwnd):
+    pid = ctypes.c_ulong()
+    ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value == os.getpid()
+
+
+def typing_target():
+    """The window the words should go into: the active window, unless that is one of this
+    app's own (hidden) windows - then the top visible window of another app."""
+    user32 = ctypes.windll.user32
+    h = user32.GetForegroundWindow()
+    if h and not _is_own_window(h):
+        return h
+    h = user32.GetWindow(user32.GetDesktopWindow(), 5)        # GW_CHILD: top of the z-order
+    while h:
+        ex = user32.GetWindowLongW(h, -20)
+        if (user32.IsWindowVisible(h) and not _is_own_window(h) and user32.GetWindowTextLengthW(h) > 0
+                and not ex & 0x80 and not user32.IsIconic(h)):          # skip tool windows / minimised
+            return h
+        h = user32.GetWindow(h, 2)                                    # GW_HWNDNEXT
+    return None
+
+
+def insert_text(text, target=None, mode="type"):
+    """Put text into `target`, the window you were typing in when you pressed the talk key."""
     user32 = ctypes.windll.user32
     # Wait (up to 1 s) for Alt/Ctrl/Shift to be let go, so Ctrl+V isn't mixed with them.
     end = time.time() + 1.0
@@ -263,18 +323,22 @@ def paste_text(text, target=None):
     if target and user32.IsWindow(target) and user32.GetForegroundWindow() != target:
         user32.SetForegroundWindow(target)
         time.sleep(0.1)
-    try:
-        old = pyperclip.paste()
-    except Exception:
-        old = None
-    pyperclip.copy(text)
-    time.sleep(0.05)
-    keyboard.send("ctrl+v")
-    time.sleep(0.6)               # give slower apps time to read the clipboard
-    if old is not None:
-        pyperclip.copy(old)
+    if mode == "type":
+        type_unicode(text)
+    else:
+        try:
+            old = pyperclip.paste()
+        except Exception:
+            old = None
+        pyperclip.copy(text)
+        time.sleep(0.05)
+        keyboard.send("ctrl+v")
+        time.sleep(0.6)               # give slower apps time to read the clipboard
+        if old is not None:
+            pyperclip.copy(old)
     same = not target or user32.GetForegroundWindow() == target
-    log.info("pasted %d chars (%s)", len(text), "same window" if same else "focus had moved")
+    log.info("%s %d chars (%s)", "typed" if mode == "type" else "pasted", len(text),
+             "same window" if same else "focus had moved")
 
 
 # ---------------------------------------------------------------- sounds
@@ -586,6 +650,11 @@ class SettingsWindow:
         ttk.Scale(f, from_=0, to=100, variable=self.volume, length=180) \
             .grid(row=row, column=1, sticky="w")
         row += 1
+        label("How to put text in")
+        self.insert = tk.StringVar(value=rev(INSERT_MODES, cfg["insert"], "Type it (works everywhere)"))
+        ttk.Combobox(f, textvariable=self.insert, values=list(INSERT_MODES), state="readonly", width=24) \
+            .grid(row=row, column=1, sticky="w")
+        row += 1
         self.space = tk.BooleanVar(value=cfg["add_space"])
         ttk.Checkbutton(f, text="Add a space after each sentence", variable=self.space) \
             .grid(row=row, column=0, columnspan=3, sticky="w")
@@ -678,6 +747,7 @@ class SettingsWindow:
         cfg["sound"] = SOUNDS[self.sound.get()]
         cfg["volume"] = round(self.volume.get() / 100, 2)
         cfg["add_space"] = self.space.get()
+        cfg["insert"] = INSERT_MODES[self.insert.get()]
         cfg["groq_api_key"] = self.key.get().strip()
         cfg["engine"] = "offline" if self.offline.get() else "cloud"
         save_config(cfg)
@@ -700,8 +770,19 @@ class App:
         self.rec = Recorder()
         self.recording = False
         self.ui = queue.Queue()                 # jobs for the Tk thread
+        previous = ctypes.windll.user32.GetForegroundWindow()
         self.root = tk.Tk()
         self.root.withdraw()
+        # Creating Tk makes its hidden window the active one, which would swallow your typing.
+        # Make that hidden window impossible to activate, and hand focus back to what you were using.
+        self.root.update_idletasks()
+        try:
+            user32 = ctypes.windll.user32
+            rh = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            user32.SetWindowLongW(rh, -20, user32.GetWindowLongW(rh, -20) | 0x08000000 | 0x80)
+        except Exception:
+            log.exception("root style failed")
+        self.previous_window = previous
         self.overlay = Overlay(self.root, self)
         self.settings_win = None
         self.target = None            # window you were typing in when you pressed the talk key
@@ -771,7 +852,7 @@ class App:
     def on_down(self):
         if self.recording or self.cfg["paused"]:
             return
-        self.target = ctypes.windll.user32.GetForegroundWindow()   # where the words should go
+        self.target = typing_target()   # where the words should go (never our own hidden window)
         if self.cfg["engine"] == "cloud" and not self.cfg["groq_api_key"]:
             self.icon.notify("Add your Groq key first: click the logo > Settings.", APP_NAME)
             return
@@ -814,7 +895,7 @@ class App:
             log.info("transcribed %.1fs audio in %.1fs, %d chars", len(audio) / SAMPLE_RATE,
                      time.time() - t, len(text))
             if text:
-                paste_text(text + (" " if self.cfg["add_space"] else ""), self.target)
+                insert_text(text + (" " if self.cfg["add_space"] else ""), self.target, self.cfg["insert"])
         except Exception as e:
             log.exception("transcription failed")
             self.icon.notify(str(e)[:250], APP_NAME)
@@ -832,6 +913,19 @@ class App:
             log.exception("ui job failed")
         self.root.after(30, self.pump)
 
+    def give_focus_back(self):
+        """If our hidden window holds the focus, give it back to the app you were using."""
+        user32 = ctypes.windll.user32
+        fg = user32.GetForegroundWindow()
+        if fg and not _is_own_window(fg):
+            return
+        prev = self.previous_window
+        if not (prev and user32.IsWindow(prev) and not _is_own_window(prev)):
+            prev = typing_target()
+        if prev:
+            user32.SetForegroundWindow(prev)
+            log.info("gave focus back after start")
+
     def quit(self, *_):
         log.info("quit")
         keyboard.unhook_all()
@@ -845,6 +939,7 @@ class App:
         log.info("start v%s, hotkey=%s, key set=%s", VERSION, self.cfg["hotkey"], bool(self.cfg["groq_api_key"]))
         self.bind_hotkey()
         self.icon.run_detached()
+        self.root.after(300, self.give_focus_back)
         if self.cfg["engine"] == "cloud" and not self.cfg["groq_api_key"]:
             self.root.after(1500, lambda: SettingsWindow(self))
         else:
