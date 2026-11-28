@@ -4,19 +4,23 @@ A tiny Windows tray app: **hold a hotkey, speak, let go**, and your words are ty
 
 ## Use
 1. Run `HighAlchemyVoice.exe`. Your High Alchemy logo (gold nuggets + flask) appears by the clock (click the ^ arrow if hidden).
-2. The first time, it asks for your Groq API key. Paste it in (get one free at console.groq.com > API Keys).
+2. The first time, the Settings window opens. Paste your Groq API key, click **Test key**, then **Save**.
 3. Hold the **Right Alt** key (right of the spacebar), speak, let go.
 
-Status dot on the logo: none = ready, red = listening, blue = writing.
+While you talk, a live heartbeat line shows your voice on screen. Status dot on the logo: none = ready, red = listening, blue = writing, faded = paused.
 
-## Right-click menu
-- Visual cue: floating bubble / glow bar at bottom of screen / logo colour only
-- Sounds on/off
-- Change hotkey
-- Set Groq key
-- Work offline (slower; needs `pip install faster-whisper`)
-- Start with Windows
-- Quit
+## Settings (left-click the logo)
+- Talk key: Right Alt, Ctrl+Space, Ctrl+Alt+Space, F9, Caps Lock
+- Microphone choice, mic sensitivity (boost), ignore very quiet clips, 3-second mic test
+- Language: English or auto-detect
+- While listening show: heartbeat line / glow bar / logo dot only; line colour; top or bottom of screen
+- Beeps on/off, add a space after each sentence
+- Groq key with Test button, Start with Windows, work offline
+- Open log (`%APPDATA%\HighAlchemyVoice\log.txt`) to see what happened
+
+Right-click the logo for: Settings, Pause, Open log, Quit.
+
+Safety: the app only listens to the keyboard and never blocks any key.
 
 Settings live in `%APPDATA%\HighAlchemyVoice\config.json` (never commit this file; it holds your key).
 
