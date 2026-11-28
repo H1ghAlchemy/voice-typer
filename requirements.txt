@@ -1,0 +1,9 @@
+keyboard
+numpy
+pyperclip
+pystray
+requests
+sounddevice
+Pillow
+# optional, only for the offline engine:
+# faster-whisper
