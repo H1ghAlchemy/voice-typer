@@ -833,8 +833,10 @@ class App:
             def on_event(e):
                 if matches(e):
                     if e.event_type == keyboard.KEY_DOWN:
-                        if is_alt and not self.recording:
-                            mask_alt_menu()    # stop Alt from opening app menus
+                        if is_alt:
+                            # Every auto-repeat of a held Alt re-arms the app's "lone Alt" menu
+                            # (Claude/Electron, Windows menus), so mask after EACH one, not just the first.
+                            mask_alt_menu()
                         self.on_down()
                     else:
                         self.on_up()
