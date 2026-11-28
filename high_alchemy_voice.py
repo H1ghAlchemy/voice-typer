@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import queue
+import ctypes
 import sys
 import threading
 import time
@@ -49,6 +50,8 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 HOTKEYS = {                       # label shown in Settings -> value saved
     "Right Alt": "right alt",
+    "Right Ctrl": "right ctrl",
+    "Fn (laptop key)": "fn",
     "Ctrl + Space": "ctrl+space",
     "Ctrl + Alt + Space": "ctrl+alt+space",
     "F9": "f9",
@@ -57,17 +60,28 @@ HOTKEYS = {                       # label shown in Settings -> value saved
 CUES = {"Heartbeat line": "wave", "Glow bar at bottom": "glow", "Logo dot only": "tray"}
 COLOURS = {"Gold": "#f5d90a", "Green": "#36d14a", "Red": "#ff4d5e", "Blue": "#3ca0f0", "White": "#ffffff"}
 LANGS = {"English": "en", "Auto-detect": ""}
+SOUNDS = {"Soft chime": "chime", "Bubble": "bubble", "Click": "click", "Off": "off"}
+
+# Talk keys that are a single key matched by name (listen only, never blocked).
+# Left/Right Alt share a scan code, so the name tells them apart. Fn has no name; on
+# laptops that report it at all it arrives as scan code 99.
+SOLO_KEYS = {
+    "right alt": lambda e: e.name in ("right alt", "alt gr"),
+    "right ctrl": lambda e: e.name == "right ctrl",
+    "fn": lambda e: e.name is None and e.scan_code == 99,
+}
 
 DEFAULT_CONFIG = {
     "groq_api_key": "",
     "hotkey": "right alt",
     "mic_device": "",             # "" = Windows default microphone
     "sensitivity": 1.5,           # mic boost: 0.5 (quiet) .. 4.0 (loud)
-    "silence_cutoff": 0.01,       # ignore clips quieter than this (0 = never ignore)
+    "silence_cutoff": 0.003,      # ignore clips quieter than this (0 = never ignore)
     "cue": "wave",
     "wave_colour": "#f5d90a",
     "cue_position": "bottom",     # "bottom" or "top"
-    "sounds": True,
+    "sound": "chime",             # chime / bubble / click / off
+    "volume": 0.5,                # 0.0 .. 1.0
     "add_space": True,
     "language": "en",
     "engine": "cloud",
@@ -95,9 +109,13 @@ def load_config():
     if os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, encoding="utf-8") as f:
-                cfg.update(json.load(f))
+                saved = json.load(f)
+            cfg.update(saved)
+            if saved.get("sounds") is False and "sound" not in saved:   # old on/off beep setting
+                cfg["sound"] = "off"
         except Exception:
             log.exception("config unreadable, using defaults")
+    cfg.pop("sounds", None)
     if cfg.get("cue") == "pill":          # old v1 value
         cfg["cue"] = "wave"
     return cfg
@@ -234,7 +252,17 @@ def test_groq_key(key):
         return False, f"Could not reach Groq: {e}"[:120]
 
 
-def paste_text(text):
+def paste_text(text, target=None):
+    """Paste text into `target`, the window you were typing in when you pressed the talk key."""
+    user32 = ctypes.windll.user32
+    # Wait (up to 1 s) for Alt/Ctrl/Shift to be let go, so Ctrl+V isn't mixed with them.
+    end = time.time() + 1.0
+    while time.time() < end and any(keyboard.is_pressed(k) for k in ("alt", "ctrl", "shift")):
+        time.sleep(0.02)
+    # Put focus back where you were typing (in case anything took it while you talked).
+    if target and user32.IsWindow(target) and user32.GetForegroundWindow() != target:
+        user32.SetForegroundWindow(target)
+        time.sleep(0.1)
     try:
         old = pyperclip.paste()
     except Exception:
@@ -242,9 +270,70 @@ def paste_text(text):
     pyperclip.copy(text)
     time.sleep(0.05)
     keyboard.send("ctrl+v")
-    time.sleep(0.3)
+    time.sleep(0.6)               # give slower apps time to read the clipboard
     if old is not None:
         pyperclip.copy(old)
+    same = not target or user32.GetForegroundWindow() == target
+    log.info("pasted %d chars (%s)", len(text), "same window" if same else "focus had moved")
+
+
+# ---------------------------------------------------------------- sounds
+_FADE_SR = 44100
+_sound_cache = {}
+
+
+def _fade(n, k):
+    env = np.ones(n)
+    k = max(1, min(k, n // 2))
+    ramp = np.linspace(0.0, 1.0, k)
+    env[:k], env[-k:] = ramp, ramp[::-1]
+    return env
+
+
+def make_sound(kind, start):
+    """Soft cue sounds made in memory as 16-bit 44.1 kHz WAV bytes (full scale; volume applied later)."""
+    sr = _FADE_SR
+    if kind == "chime":            # gentle two notes: rising to start, falling to stop
+        parts = []
+        for f in ((660, 880) if start else (880, 660)):
+            n = int(sr * 0.07)
+            t = np.arange(n) / sr
+            parts.append(np.sin(2 * np.pi * f * t) * _fade(n, int(sr * 0.015)))
+        sig, amp = np.concatenate(parts), 0.25
+    elif kind == "bubble":         # short pitch-swept blip
+        n = int(sr * 0.09)
+        f0, f1 = (380, 900) if start else (900, 380)
+        freq = f0 + (f1 - f0) * np.linspace(0, 1, n) ** 2
+        sig, amp = np.sin(2 * np.pi * np.cumsum(freq) / sr) * _fade(n, int(sr * 0.012)), 0.3
+    elif kind == "click":          # very short soft tick
+        n = int(sr * 0.008)
+        t = np.arange(n) / sr
+        sig, amp = np.sin(2 * np.pi * (1800 if start else 1300) * t) * np.hanning(n), 0.35
+    else:
+        return None
+    return (sig * amp).astype(np.float32)
+
+
+def play_sound(kind, start, volume):
+    """Play a cue without blocking. (winsound can't play memory sounds with SND_ASYNC,
+    so it plays normally on a short background thread.)"""
+    if kind == "off" or volume <= 0:
+        return
+    key = (kind, start, round(volume, 2))
+    data = _sound_cache.get(key)
+    if data is None:
+        sig = make_sound(kind, start)
+        if sig is None:
+            return
+        pcm = np.clip(sig * volume * 32767, -32768, 32767).astype("<i2")
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(_FADE_SR)
+            w.writeframes(pcm.tobytes())
+        data = _sound_cache[key] = buf.getvalue()   # cached: the bytes stay alive while playing
+    threading.Thread(target=winsound.PlaySound, args=(data, winsound.SND_MEMORY), daemon=True).start()
 
 
 def mask_alt_menu():
@@ -299,6 +388,11 @@ class Overlay:
             return
         if self.win is None:
             self._build(cfg)
+            # The overlay must never take the keyboard focus from where you are typing.
+            target = getattr(self.app, "target", None)
+            user32 = ctypes.windll.user32
+            if target and user32.IsWindow(target) and user32.GetForegroundWindow() != target:
+                user32.SetForegroundWindow(target)
         self._animate()
 
     def _build(self, cfg):
@@ -316,6 +410,15 @@ class Overlay:
             w.geometry(f"{self.W}x{self.H}+{(sw - self.W) // 2}+{y}")
             self.canvas = tk.Canvas(w, width=self.W, height=self.H, bg=KEY_BG, highlightthickness=0)
         self.canvas.pack()
+        # Never activate (no focus), no taskbar button, and clicks pass through it.
+        w.update_idletasks()
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(w.winfo_id()) or w.winfo_id()
+            ex = user32.GetWindowLongW(hwnd, -20)                       # GWL_EXSTYLE
+            user32.SetWindowLongW(hwnd, -20, ex | 0x08000000 | 0x80 | 0x20)  # NOACTIVATE|TOOLWINDOW|TRANSPARENT
+        except Exception:
+            log.exception("overlay style failed")
         self.win = w
 
     def _animate(self):
@@ -470,9 +573,18 @@ class SettingsWindow:
         ttk.Combobox(f, textvariable=self.pos, values=["Bottom", "Top"], state="readonly", width=24) \
             .grid(row=row, column=1, sticky="w")
         row += 1
-        self.sounds = tk.BooleanVar(value=cfg["sounds"])
-        ttk.Checkbutton(f, text="Beep when it starts and stops listening", variable=self.sounds) \
-            .grid(row=row, column=0, columnspan=3, sticky="w")
+        label("Sound")
+        self.sound = tk.StringVar(value=rev(SOUNDS, cfg["sound"], "Soft chime"))
+        ttk.Combobox(f, textvariable=self.sound, values=list(SOUNDS), state="readonly", width=24) \
+            .grid(row=row, column=1, sticky="w")
+        ttk.Button(f, text="Play", width=6,
+                   command=lambda: play_sound(SOUNDS[self.sound.get()], True, self.volume.get() / 100)) \
+            .grid(row=row, column=2, sticky="w", padx=(6, 0))
+        row += 1
+        label("Volume")
+        self.volume = tk.DoubleVar(value=cfg["volume"] * 100)
+        ttk.Scale(f, from_=0, to=100, variable=self.volume, length=180) \
+            .grid(row=row, column=1, sticky="w")
         row += 1
         self.space = tk.BooleanVar(value=cfg["add_space"])
         ttk.Checkbutton(f, text="Add a space after each sentence", variable=self.space) \
@@ -563,7 +675,8 @@ class SettingsWindow:
         cfg["cue"] = CUES[self.cue.get()]
         cfg["wave_colour"] = COLOURS[self.colour.get()]
         cfg["cue_position"] = "top" if self.pos.get() == "Top" else "bottom"
-        cfg["sounds"] = self.sounds.get()
+        cfg["sound"] = SOUNDS[self.sound.get()]
+        cfg["volume"] = round(self.volume.get() / 100, 2)
         cfg["add_space"] = self.space.get()
         cfg["groq_api_key"] = self.key.get().strip()
         cfg["engine"] = "offline" if self.offline.get() else "cloud"
@@ -591,6 +704,7 @@ class App:
         self.root.withdraw()
         self.overlay = Overlay(self.root, self)
         self.settings_win = None
+        self.target = None            # window you were typing in when you pressed the talk key
         self.icon = pystray.Icon("HighAlchemyVoice", ICONS["paused" if self.cfg["paused"] else "idle"],
                                  APP_NAME, menu=self.build_menu())
 
@@ -622,9 +736,8 @@ class App:
         else:
             self.ui.put(lambda: self.overlay.show(s))
 
-    def beep(self, f):
-        if self.cfg["sounds"]:
-            threading.Thread(target=winsound.Beep, args=(f, 60), daemon=True).start()
+    def cue_sound(self, start):
+        play_sound(self.cfg["sound"], start, self.cfg["volume"])
 
     # hotkey (listen only - never suppress)
     def bind_hotkey(self):
@@ -632,23 +745,19 @@ class App:
         keys = self.cfg["hotkey"].split("+")
         trigger, mods = keys[-1], keys[:-1]
         log.info("hotkey bound: %s", self.cfg["hotkey"])
-        if not mods and trigger in ("right alt", "alt gr"):
-            names = ("right alt", "alt gr")
-
-            seen = {"n": 0}
+        if not mods and trigger in ("alt gr", *SOLO_KEYS):
+            matches = SOLO_KEYS.get(trigger, SOLO_KEYS["right alt"])
+            is_alt = trigger in ("right alt", "alt gr")
 
             def on_event(e):
-                if seen["n"] < 40 and e.name and "alt" in e.name:   # helps diagnose key names
-                    seen["n"] += 1
-                    log.info("alt event: name=%r scan=%s type=%s", e.name, e.scan_code, e.event_type)
-                if e.name in names:
+                if matches(e):
                     if e.event_type == keyboard.KEY_DOWN:
-                        if not self.recording:
-                            mask_alt_menu()
+                        if is_alt and not self.recording:
+                            mask_alt_menu()    # stop Alt from opening app menus
                         self.on_down()
                     else:
                         self.on_up()
-            keyboard.hook(on_event)
+            keyboard.hook(on_event)            # listen only, never suppress
             return
 
         def down(e):
@@ -662,6 +771,7 @@ class App:
     def on_down(self):
         if self.recording or self.cfg["paused"]:
             return
+        self.target = ctypes.windll.user32.GetForegroundWindow()   # where the words should go
         if self.cfg["engine"] == "cloud" and not self.cfg["groq_api_key"]:
             self.icon.notify("Add your Groq key first: click the logo > Settings.", APP_NAME)
             return
@@ -673,7 +783,7 @@ class App:
             return
         self.recording = True
         log.info("listening")
-        self.beep(880)
+        self.cue_sound(True)
         self.set_state("rec")
 
     def on_up(self):
@@ -681,7 +791,7 @@ class App:
             return
         self.recording = False
         audio = self.rec.stop()
-        self.beep(600)
+        self.cue_sound(False)
         if audio is None or len(audio) < SAMPLE_RATE * 0.3:
             log.info("too short, ignored")
             self.set_state("idle")
@@ -704,7 +814,7 @@ class App:
             log.info("transcribed %.1fs audio in %.1fs, %d chars", len(audio) / SAMPLE_RATE,
                      time.time() - t, len(text))
             if text:
-                paste_text(text + (" " if self.cfg["add_space"] else ""))
+                paste_text(text + (" " if self.cfg["add_space"] else ""), self.target)
         except Exception as e:
             log.exception("transcription failed")
             self.icon.notify(str(e)[:250], APP_NAME)
