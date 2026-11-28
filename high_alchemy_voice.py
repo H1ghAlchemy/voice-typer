@@ -163,6 +163,14 @@ def paste_text(text):
         pyperclip.copy(old)
 
 
+def mask_alt_menu():
+    """Tap an unused key (VK 0xE8) while Alt is held. Windows then won't open
+    the app's menu bar when Alt is released. Same trick AutoHotkey uses."""
+    import ctypes
+    ctypes.windll.user32.keybd_event(0xE8, 0, 0, 0)
+    ctypes.windll.user32.keybd_event(0xE8, 0, 2, 0)   # 2 = KEYEVENTF_KEYUP
+
+
 # ---------- start with Windows ----------
 def get_autostart():
     import winreg
@@ -299,22 +307,24 @@ class App:
         keyboard.unhook_all()
         keys = self.cfg["hotkey"].split("+")
         trigger, mods = keys[-1], keys[:-1]
-        # A single key (like Right Alt) is "swallowed" so other apps never see it:
-        # otherwise Alt would open the app's menu bar and block the paste.
-        solo = not mods
+        # SAFETY: this app NEVER blocks (suppresses) any key. It only listens.
+        # So even if it crashes or freezes, your keyboard keeps working.
+        if not mods and trigger in ("right alt", "alt gr"):
+            # Right Alt alone: match by the key's name so Left Alt is ignored.
+            names = ("right alt", "alt gr")
 
-        def on_key(e):
-            # Left and Right Alt share one scan code, so check the name: let other keys through.
-            if solo and (e.name or "").lower() != trigger:
-                return True
-            if e.event_type == keyboard.KEY_DOWN:
-                if all(keyboard.is_pressed(m) for m in mods):
-                    self.on_down()
-            else:
-                self.on_up()
-            return not solo  # False = swallow the key
-
-        keyboard.hook_key(trigger, on_key, suppress=solo)
+            def on_event(e):
+                if e.name in names:
+                    if e.event_type == keyboard.KEY_DOWN:
+                        if not self.recording:
+                            mask_alt_menu()    # stop Alt from opening app menus
+                        self.on_down()
+                    else:
+                        self.on_up()
+            keyboard.hook(on_event)            # listen only, never suppress
+            return
+        keyboard.on_press_key(trigger, lambda e: all(keyboard.is_pressed(m) for m in mods) and self.on_down())
+        keyboard.on_release_key(trigger, lambda e: self.on_up())
         for m in mods:
             keyboard.on_release_key(m, lambda e: self.on_up())
 
