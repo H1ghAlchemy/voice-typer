@@ -601,7 +601,8 @@ class App:
             Menu.SEPARATOR,
             Item("Pause", lambda *_: self.toggle_pause(), checked=lambda _: self.cfg["paused"]),
             Item("Open log", lambda *_: os.startfile(LOG_PATH)),
-            Item("Quit", self.quit),
+            Menu.SEPARATOR,
+            Item("Quit High Alchemy Voice", self.quit),
         )
 
     def hotkey_label(self):
@@ -724,7 +725,10 @@ class App:
     def quit(self, *_):
         log.info("quit")
         keyboard.unhook_all()
-        self.icon.stop()
+        try:
+            self.icon.stop()
+        except Exception:
+            log.exception("tray stop failed")
         self.ui.put(self.root.destroy)
 
     def run(self):
@@ -738,9 +742,26 @@ class App:
                 f"Ready. Hold {self.hotkey_label()} and speak.", APP_NAME))
         self.pump()
         self.root.mainloop()
+        os._exit(0)   # Quit means quit: don't let a leftover thread keep the app alive
+
+
+def already_running():
+    """True if another copy of the app is open (only one tray icon at a time)."""
+    import ctypes
+    global _instance_mutex
+    _instance_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\HighAlchemyVoice")
+    if ctypes.windll.kernel32.GetLastError() == 183:   # ERROR_ALREADY_EXISTS
+        ctypes.windll.user32.MessageBoxW(
+            None, "High Alchemy Voice is already running.\n\nLook for its logo by the clock "
+                  "(click the ^ arrow if you can't see it). Right-click it for Settings or Quit.",
+            APP_NAME, 0x40)
+        return True
+    return False
 
 
 if __name__ == "__main__":
+    if already_running():
+        sys.exit(0)
     try:
         App().run()
     except Exception:
