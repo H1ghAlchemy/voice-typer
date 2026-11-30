@@ -48,6 +48,20 @@ GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 TIDY_MODEL = "llama-3.1-8b-instant"
+USAGE_PATH = os.path.join(CONFIG_DIR, "usage.json")
+
+# Groq FREE plan limits (from console.groq.com/settings/limits; Groq can change them).
+# On the free plan Groq never charges you: going over a limit only means "wait a bit" (error 429).
+FREE_LIMITS = {
+    "speech_requests_day": 2000,
+    "speech_seconds_hour": 7200,      # 2 hours of audio per hour
+    "speech_seconds_day": 28800,      # 8 hours of audio per day
+    "tidy_requests_day": 14400,
+    "tidy_tokens_day": 500000,
+}
+PAID_PRICE_PER_AUDIO_HOUR = 0.04      # US$, whisper-large-v3-turbo (only if you ever upgraded)
+PAID_PRICE_PER_M_TOKENS = 0.08        # US$, rough blended price of llama-3.1-8b-instant
+WARN_AT = 0.8                         # warn when 80% of a free daily limit is used
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 HOTKEYS = {                       # label shown in Settings -> value saved
@@ -277,6 +291,81 @@ def to_wav(audio):
 _http = requests.Session()        # one connection, kept alive: saves ~0.2-0.5 s per dictation
 
 
+# ---------------------------------------------------------------- usage tracking
+_usage_lock = threading.Lock()
+
+
+def _blank_usage():
+    return {"day": time.strftime("%Y-%m-%d"), "hour": time.strftime("%Y-%m-%d %H"),
+            "speech_requests_day": 0, "speech_seconds_day": 0.0, "speech_seconds_hour": 0.0,
+            "tidy_requests_day": 0, "tidy_tokens_day": 0,
+            "month": time.strftime("%Y-%m"), "speech_seconds_month": 0.0, "tidy_tokens_month": 0,
+            "speech_seconds_total": 0.0, "dictations_total": 0, "groq_remaining": {}}
+
+
+def load_usage():
+    u = _blank_usage()
+    try:
+        with open(USAGE_PATH, encoding="utf-8") as f:
+            u.update(json.load(f))
+    except Exception:
+        pass
+    now_day, now_hour, now_month = time.strftime("%Y-%m-%d"), time.strftime("%Y-%m-%d %H"), time.strftime("%Y-%m")
+    if u["day"] != now_day:
+        u.update(day=now_day, speech_requests_day=0, speech_seconds_day=0.0,
+                 tidy_requests_day=0, tidy_tokens_day=0)
+    if u["hour"] != now_hour:
+        u.update(hour=now_hour, speech_seconds_hour=0.0)
+    if u["month"] != now_month:
+        u.update(month=now_month, speech_seconds_month=0.0, tidy_tokens_month=0)
+    return u
+
+
+def record_usage(kind, amount=0.0, tokens=0, headers=None):
+    """Count what we send to Groq (kept on this PC only)."""
+    with _usage_lock:
+        u = load_usage()
+        if kind == "speech":
+            # Groq bills/limits each request as at least 10 seconds of audio
+            secs = max(10.0, amount)
+            u["speech_requests_day"] += 1
+            u["speech_seconds_day"] += secs
+            u["speech_seconds_hour"] += secs
+            u["speech_seconds_month"] += secs
+            u["speech_seconds_total"] += amount
+            u["dictations_total"] += 1
+        elif kind == "tidy":
+            u["tidy_requests_day"] += 1
+            u["tidy_tokens_day"] += tokens
+            u["tidy_tokens_month"] += tokens
+        if headers:
+            rem = {k: v for k, v in headers.items() if k.lower().startswith("x-ratelimit")}
+            if rem:
+                u["groq_remaining"][kind] = rem
+        try:
+            with open(USAGE_PATH, "w", encoding="utf-8") as f:
+                json.dump(u, f, indent=2)
+        except Exception:
+            log.exception("could not save usage")
+        return u
+
+
+def usage_summary(u=None):
+    """Plain-English usage lines plus the highest share of any free limit used today."""
+    u = u or load_usage()
+    parts = {
+        "Speech today": (u["speech_seconds_day"], FREE_LIMITS["speech_seconds_day"]),
+        "Speech this hour": (u["speech_seconds_hour"], FREE_LIMITS["speech_seconds_hour"]),
+        "Dictations today": (u["speech_requests_day"], FREE_LIMITS["speech_requests_day"]),
+        "Tidy-ups today": (u["tidy_requests_day"], FREE_LIMITS["tidy_requests_day"]),
+        "Tidy-up words today": (u["tidy_tokens_day"], FREE_LIMITS["tidy_tokens_day"]),
+    }
+    worst = max(used / lim for used, lim in parts.values())
+    month_value = (u["speech_seconds_month"] / 3600 * PAID_PRICE_PER_AUDIO_HOUR
+                   + u["tidy_tokens_month"] / 1e6 * PAID_PRICE_PER_M_TOKENS)
+    return parts, worst, month_value
+
+
 def warm_up(key):
     """Open the connection to Groq ahead of time so the first dictation is fast too."""
     if not key:
@@ -294,10 +383,13 @@ def transcribe_cloud(audio, cfg):
     r = _http.post(GROQ_URL, timeout=30, data=data,
                       headers={"Authorization": f"Bearer {cfg['groq_api_key']}"},
                       files={"file": ("speech.wav", to_wav(audio), "audio/wav")})
+    if r.ok:
+        record_usage("speech", len(audio) / SAMPLE_RATE, headers=r.headers)
     if r.status_code == 401:
         raise RuntimeError("Your Groq key is missing or wrong. Open Settings to fix it.")
     if r.status_code == 429:
-        raise RuntimeError("Groq's free limit is used up for now. Try again a bit later.")
+        raise RuntimeError("You've reached Groq's FREE limit for now (no charge). "
+                           "It resets within the hour or tomorrow. Try again a bit later.")
     r.raise_for_status()
     return r.json().get("text", "").strip()
 
@@ -336,7 +428,9 @@ def tidy_text(text, cfg):
                              "messages": [{"role": "system", "content": TIDY_PROMPT},
                                           {"role": "user", "content": f"<dictation>{text}</dictation>"}]})
         r.raise_for_status()
-        out = r.json()["choices"][0]["message"]["content"].strip()
+        body = r.json()
+        record_usage("tidy", tokens=int(body.get("usage", {}).get("total_tokens", 0)), headers=r.headers)
+        out = body["choices"][0]["message"]["content"].strip()
         out = out.replace("<dictation>", "").replace("</dictation>", "").strip().strip('"').strip()
         if not out or not (0.6 * len(text) <= len(out) <= 1.4 * len(text) + 5):
             log.info("tidy result rejected (%d -> %d chars)", len(text), len(out))
@@ -890,6 +984,24 @@ class SettingsWindow:
             .grid(row=row, column=0, columnspan=3, sticky="w")
         row += 1
 
+        # --- usage
+        section("Usage (Groq free plan: you are never charged)")
+        parts, worst, month_value = usage_summary()
+        for name, (used, lim) in parts.items():
+            label(name)
+            bar = ttk.Progressbar(f, length=220, maximum=100, value=min(100, used / lim * 100))
+            bar.grid(row=row, column=1, sticky="w")
+            if "Speech" in name:
+                txt = f"{used / 60:.0f} of {lim / 60:.0f} min"
+            else:
+                txt = f"{int(used):,} of {lim:,}"
+            ttk.Label(f, text=txt).grid(row=row, column=2, sticky="w")
+            row += 1
+        ttk.Label(f, text=(f"Cost to you: $0.00 (free plan). If you ever upgraded, this month would be about "
+                           f"${month_value:.2f}."), foreground="#2e7d32") \
+            .grid(row=row, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        row += 1
+
         # --- account
         section("Groq key and startup")
         label("Groq API key")
@@ -1027,12 +1139,32 @@ class App:
         return Menu(
             Item("Settings...", lambda *_: self.ui.put(lambda: SettingsWindow(self)), default=True),
             Item(lambda _: f"Hold {self.hotkey_label()} to talk", None, enabled=False),
+            Item(lambda _: self.usage_line(), None, enabled=False),
             Menu.SEPARATOR,
             Item("Pause", lambda *_: self.toggle_pause(), checked=lambda _: self.cfg["paused"]),
             Item("Open log", lambda *_: os.startfile(LOG_PATH)),
             Menu.SEPARATOR,
             Item("Quit High Alchemy Voice", self.quit),
         )
+
+    def usage_line(self):
+        try:
+            parts, worst, _ = usage_summary()
+            used, lim = parts["Speech today"]
+            return f"Free today: {used / 60:.0f} of {lim / 60:.0f} min used ($0.00)"
+        except Exception:
+            return "Usage: not available"
+
+    def check_usage_warning(self):
+        try:
+            parts, worst, _ = usage_summary()
+        except Exception:
+            return
+        self.icon.update_menu()
+        if worst >= WARN_AT and not getattr(self, "warned_day", None) == time.strftime("%Y-%m-%d"):
+            self.warned_day = time.strftime("%Y-%m-%d")
+            self.icon.notify(f"Heads up: {worst:.0%} of today's FREE Groq limit is used. "
+                             "You still won't be charged; it just pauses until the limit resets.", APP_NAME)
 
     def hotkey_label(self):
         return next((k for k, v in HOTKEYS.items() if v == self.cfg["hotkey"]), self.cfg["hotkey"].title())
@@ -1155,6 +1287,7 @@ class App:
             self.icon.notify(str(e)[:250], APP_NAME)
         finally:
             self.set_state("idle")
+            self.check_usage_warning()
 
     # lifecycle
     def pump(self):
