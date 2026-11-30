@@ -39,7 +39,7 @@ from pystray import Menu, MenuItem as Item
 from logo_data import LOGO_B64
 
 APP_NAME = "High Alchemy Voice"
-VERSION = "3.0"
+VERSION = "3.1"
 SAMPLE_RATE = 16000
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", "."), "HighAlchemyVoice")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
@@ -49,6 +49,11 @@ GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 TIDY_MODEL = "llama-3.1-8b-instant"
 USAGE_PATH = os.path.join(CONFIG_DIR, "usage.json")
+HISTORY_PATH = os.path.join(CONFIG_DIR, "history.json")
+HISTORY_SIZE = 20
+UPDATE_REPO = "H1ghAlchemy/voice-typer"            # GitHub releases are checked here for updates
+DOUBLE_TAP_GAP = 0.4                               # seconds between taps for hands-free mode
+HANDS_FREE_MAX = 300                               # hands-free stops by itself after 5 minutes
 
 # Groq FREE plan limits (from console.groq.com/settings/limits; Groq can change them).
 # On the free plan Groq never charges you: going over a limit only means "wait a bit" (error 429).
@@ -105,6 +110,11 @@ DEFAULT_CONFIG = {
     "insert": "paste",            # "paste" (all at once) or "type" (keystrokes, letter by letter)
     "tidy": True,                 # clean up grammar/punctuation with a fast Groq model
     "keep_mic_ready": True,       # keep the mic open so recording starts instantly
+    "vocabulary": ["High Alchemy", "Claude", "Groq"],   # add your own names in Settings
+    "hands_free": True,           # double-tap the talk key to keep listening without holding it
+    "offline_backup": True,       # if the internet drops, turn speech into text on this PC
+    "auto_update": True,          # check GitHub for a newer version once a day
+    "update_token": "",           # only needed while the GitHub repo is private
     "language": "en",
     "engine": "cloud",
     "offline_model": "base.en",
@@ -366,6 +376,79 @@ def usage_summary(u=None):
     return parts, worst, month_value
 
 
+# ---------------------------------------------------------------- history
+def load_history():
+    try:
+        with open(HISTORY_PATH, encoding="utf-8") as f:
+            return json.load(f)[:HISTORY_SIZE]
+    except Exception:
+        return []
+
+
+def add_history(text):
+    h = [{"t": time.strftime("%H:%M"), "text": text}] + load_history()
+    try:
+        with open(HISTORY_PATH, "w", encoding="utf-8") as f:
+            json.dump(h[:HISTORY_SIZE], f, indent=1)
+    except Exception:
+        log.exception("could not save history")
+
+
+# ---------------------------------------------------------------- auto-update
+def _version_tuple(v):
+    try:
+        return tuple(int(x) for x in v.lstrip("vV").split("."))
+    except Exception:
+        return (0,)
+
+
+def check_for_update(cfg):
+    """Return (version, download_url, headers) if GitHub has a newer release, else None."""
+    headers = {"Accept": "application/vnd.github+json"}
+    if cfg.get("update_token"):
+        headers["Authorization"] = f"Bearer {cfg['update_token']}"
+    r = _http.get(f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest", headers=headers, timeout=10)
+    if r.status_code != 200:
+        log.info("update check: GitHub answered %s", r.status_code)
+        return None
+    rel = r.json()
+    latest = rel.get("tag_name", "")
+    if _version_tuple(latest) <= _version_tuple(VERSION):
+        return None
+    for a in rel.get("assets", []):
+        if a.get("name", "").lower() == "highalchemyvoice.exe":
+            dl_headers = {"Accept": "application/octet-stream"}
+            if cfg.get("update_token"):
+                dl_headers["Authorization"] = headers["Authorization"]
+            return latest, a["url"], dl_headers
+    return None
+
+
+def install_update(url, headers):
+    """Download the new exe next to this one, then swap them after this app quits."""
+    if not getattr(sys, "frozen", False):
+        raise RuntimeError("Updates only apply to the installed app")
+    exe = sys.executable
+    new = exe + ".new"
+    with _http.get(url, headers=headers, timeout=120, stream=True) as r:
+        r.raise_for_status()
+        with open(new, "wb") as f:
+            for chunk in r.iter_content(1 << 16):
+                f.write(chunk)
+    if os.path.getsize(new) < 1_000_000:
+        os.remove(new)
+        raise RuntimeError("Downloaded update looks too small")
+    bat = os.path.join(CONFIG_DIR, "update.bat")
+    with open(bat, "w", encoding="utf-8") as f:
+        f.write(f"""@echo off
+ping 127.0.0.1 -n 3 >nul
+move /y "{new}" "{exe}" >nul
+start "" "{exe}"
+del "%~f0"
+""")
+    os.startfile(bat)        # runs after we quit: replaces the exe and starts the new one
+
+
 def warm_up(key):
     """Open the connection to Groq ahead of time so the first dictation is fast too."""
     if not key:
@@ -378,6 +461,10 @@ def warm_up(key):
 
 def transcribe_cloud(audio, cfg):
     data = {"model": "whisper-large-v3-turbo", "response_format": "json", "temperature": "0"}
+    words = [w.strip() for w in cfg.get("vocabulary", []) if w.strip()]
+    if words:
+        # A short "prompt" of names makes Whisper much more likely to spell them right.
+        data["prompt"] = ("Names: " + ", ".join(words))[:600]
     if cfg["language"]:
         data["language"] = cfg["language"]
     r = _http.post(GROQ_URL, timeout=30, data=data,
@@ -397,15 +484,31 @@ def transcribe_cloud(audio, cfg):
 _offline_model = None
 
 
-def transcribe_offline(audio, cfg):
+def offline_available():
+    import importlib.util
+    return importlib.util.find_spec("faster_whisper") is not None
+
+
+def load_offline_model(cfg):
+    """Load (and the first time, download about 140 MB of) the on-PC speech model."""
     global _offline_model
     if _offline_model is None:
         from faster_whisper import WhisperModel   # optional extra
         _offline_model = WhisperModel(cfg["offline_model"], device="cpu", compute_type="int8",
                                       download_root=os.path.join(CONFIG_DIR, "models"))
-    segs, _ = _offline_model.transcribe(audio, language=cfg["language"] or None,
-                                        beam_size=1, vad_filter=True)
+    return _offline_model
+
+
+def transcribe_offline(audio, cfg):
+    model = load_offline_model(cfg)
+    words = [w.strip() for w in cfg.get("vocabulary", []) if w.strip()]
+    segs, _ = model.transcribe(audio, language=cfg["language"] or None, beam_size=1, vad_filter=True,
+                               initial_prompt=("Names: " + ", ".join(words)) if words else None)
     return " ".join(s.text.strip() for s in segs).strip()
+
+
+def is_connection_problem(exc):
+    return isinstance(exc, (requests.ConnectionError, requests.Timeout))
 
 
 TIDY_PROMPT = (
@@ -421,11 +524,13 @@ def tidy_text(text, cfg):
     if not text or len(text) < 3:
         return text
     try:
+        words = [w.strip() for w in cfg.get("vocabulary", []) if w.strip()]
+        system = TIDY_PROMPT + (" Spell these names exactly like this: " + ", ".join(words) + "." if words else "")
         r = _http.post(GROQ_CHAT_URL, timeout=3,
                        headers={"Authorization": f"Bearer {cfg['groq_api_key']}"},
                        json={"model": TIDY_MODEL, "temperature": 0,
                              "max_tokens": max(64, len(text) // 2),
-                             "messages": [{"role": "system", "content": TIDY_PROMPT},
+                             "messages": [{"role": "system", "content": system},
                                           {"role": "user", "content": f"<dictation>{text}</dictation>"}]})
         r.raise_for_status()
         body = r.json()
@@ -975,6 +1080,18 @@ class SettingsWindow:
         ttk.Checkbutton(f, text="Add a space after each sentence", variable=self.space) \
             .grid(row=row, column=0, columnspan=3, sticky="w")
         row += 1
+        self.hf = tk.BooleanVar(value=cfg["hands_free"])
+        ttk.Checkbutton(f, text="Hands-free: double-tap the talk key to keep listening (tap again to stop)",
+                        variable=self.hf).grid(row=row, column=0, columnspan=3, sticky="w")
+        row += 1
+        ttk.Label(f, text="Tip: press Esc while talking to cancel.", foreground="#888") \
+            .grid(row=row, column=0, columnspan=3, sticky="w")
+        row += 1
+        label("Words to spell right\n(one per line)")
+        self.vocab = tk.Text(f, width=34, height=4, font=("Segoe UI", 9))
+        self.vocab.insert("1.0", "\n".join(cfg.get("vocabulary", [])))
+        self.vocab.grid(row=row, column=1, columnspan=2, sticky="w", pady=3)
+        row += 1
         self.tidy = tk.BooleanVar(value=cfg["tidy"])
         ttk.Checkbutton(f, text="Tidy up my words (grammar and punctuation)", variable=self.tidy) \
             .grid(row=row, column=0, columnspan=3, sticky="w")
@@ -1014,6 +1131,15 @@ class SettingsWindow:
         row += 1
         self.auto = tk.BooleanVar(value=get_autostart())
         ttk.Checkbutton(f, text="Start with Windows", variable=self.auto) \
+            .grid(row=row, column=0, columnspan=3, sticky="w")
+        row += 1
+        self.backup = tk.BooleanVar(value=cfg["offline_backup"])
+        ttk.Checkbutton(f, text="Offline backup when the internet drops (downloads 140 MB once)"
+                        + ("" if offline_available() else " - not included in this build"),
+                        variable=self.backup).grid(row=row, column=0, columnspan=3, sticky="w")
+        row += 1
+        self.autoupd = tk.BooleanVar(value=cfg["auto_update"])
+        ttk.Checkbutton(f, text="Update automatically from GitHub", variable=self.autoupd) \
             .grid(row=row, column=0, columnspan=3, sticky="w")
         row += 1
         self.offline = tk.BooleanVar(value=cfg["engine"] == "offline")
@@ -1092,6 +1218,10 @@ class SettingsWindow:
         cfg["add_space"] = self.space.get()
         cfg["insert"] = INSERT_MODES[self.insert.get()]
         cfg["tidy"] = self.tidy.get()
+        cfg["hands_free"] = self.hf.get()
+        cfg["vocabulary"] = [w.strip() for w in self.vocab.get("1.0", "end").splitlines() if w.strip()][:40]
+        cfg["offline_backup"] = self.backup.get()
+        cfg["auto_update"] = self.autoupd.get()
         cfg["keep_mic_ready"] = self.mic_ready.get()
         cfg["groq_api_key"] = self.key.get().strip()
         cfg["engine"] = "offline" if self.offline.get() else "cloud"
@@ -1132,6 +1262,10 @@ class App:
         self.overlay = Overlay(self.root, self)
         self.settings_win = None
         self.target = None            # window you were typing in when you pressed the talk key
+        self.hands_free = False
+        self.stop_on_up = False
+        self.t_down = 0.0
+        self.last_tap_up = 0.0
         self.icon = pystray.Icon("HighAlchemyVoice", ICONS["paused" if self.cfg["paused"] else "idle"],
                                  APP_NAME, menu=self.build_menu())
 
@@ -1141,11 +1275,53 @@ class App:
             Item(lambda _: f"Hold {self.hotkey_label()} to talk", None, enabled=False),
             Item(lambda _: self.usage_line(), None, enabled=False),
             Menu.SEPARATOR,
+            Item("Recent dictations", Menu(self.history_items)),
             Item("Pause", lambda *_: self.toggle_pause(), checked=lambda _: self.cfg["paused"]),
+            Item("Check for updates", lambda *_: threading.Thread(
+                target=self.update_check, args=(True,), daemon=True).start()),
             Item("Open log", lambda *_: os.startfile(LOG_PATH)),
             Menu.SEPARATOR,
             Item("Quit High Alchemy Voice", self.quit),
         )
+
+    def history_items(self):
+        """Last 20 dictations; click one to copy it to the clipboard again."""
+        h = load_history()
+        if not h:
+            yield Item("(nothing yet)", None, enabled=False)
+            return
+        for entry in h:
+            text = entry["text"]
+            short = text if len(text) <= 48 else text[:45] + "..."
+
+            def copy(_icon=None, _item=None, text=text):
+                pyperclip.copy(text)
+                self.icon.notify("Copied. Press Ctrl+V to paste it.", APP_NAME)
+            yield Item(f"{entry['t']}  {short}", copy)
+
+    def update_check(self, by_hand=False):
+        try:
+            found = check_for_update(self.cfg)
+        except Exception as e:
+            log.info("update check failed: %s", str(e)[:120])
+            if by_hand:
+                self.icon.notify("Couldn't check for updates right now.", APP_NAME)
+            return
+        if not found:
+            if by_hand:
+                self.icon.notify(f"You have the latest version (v{VERSION}).", APP_NAME)
+            return
+        version, url, headers = found
+        if self.recording:
+            return
+        self.icon.notify(f"Updating to {version}... the app will restart in a few seconds.", APP_NAME)
+        try:
+            install_update(url, headers)
+            log.info("update to %s downloaded, restarting", version)
+            self.quit()
+        except Exception as e:
+            log.exception("update failed")
+            self.icon.notify(f"Update failed: {e}"[:200], APP_NAME)
 
     def usage_line(self):
         try:
@@ -1200,6 +1376,9 @@ class App:
             is_alt = trigger in ("right alt", "alt gr")
 
             def on_event(e):
+                if e.name == "esc" and e.event_type == keyboard.KEY_DOWN and self.recording:
+                    self.cancel()
+                    return
                 if matches(e):
                     if e.event_type == keyboard.KEY_DOWN:
                         if is_alt:
@@ -1213,14 +1392,35 @@ class App:
             return
 
         def down(e):
-            if e.event_type == keyboard.KEY_DOWN and e.name == trigger \
+            if e.name == "esc" and e.event_type == keyboard.KEY_DOWN and self.recording:
+                self.cancel()
+            elif e.event_type == keyboard.KEY_DOWN and e.name == trigger \
                     and all(keyboard.is_pressed(m) for m in mods):
                 self.on_down()
             elif e.event_type == keyboard.KEY_UP and (e.name == trigger or e.name in mods):
                 self.on_up()
         keyboard.hook(down)
 
+    def cancel(self):
+        """Esc while recording: throw the recording away, type nothing."""
+        if not self.recording:
+            return
+        self.recording = False
+        self.hands_free = False
+        self.stop_on_up = False
+        self.rec.end()
+        if not self.cfg["keep_mic_ready"]:
+            self.rec.close()
+        self.cue_sound(False)
+        self.set_state("idle")
+        log.info("cancelled with Esc")
+
     def on_down(self):
+        if self.hands_free and self.recording:
+            # A tap while in hands-free mode stops it (when the key comes back up).
+            self.hands_free = False
+            self.stop_on_up = True
+            return
         if self.recording or self.cfg["paused"]:
             return
         if self.cfg["engine"] == "cloud" and not self.cfg["groq_api_key"]:
@@ -1246,7 +1446,30 @@ class App:
     def on_up(self):
         if not self.recording:
             return
+        now = time.time()
+        stopping_hands_free = self.stop_on_up
+        if self.stop_on_up:
+            self.stop_on_up = False
+        elif self.hands_free:
+            return                                 # keep listening until the next tap
+        elif (self.cfg["hands_free"] and now - self.t_down < 0.3
+              and now - self.last_tap_up < DOUBLE_TAP_GAP + 0.3):
+            # Second quick tap: hands-free mode. Keep listening without holding the key.
+            self.hands_free = True
+            self.icon.notify("Hands-free: I'm listening. Tap the key once to stop, or Esc to cancel.", APP_NAME)
+            started = self.t_down
+            threading.Timer(HANDS_FREE_MAX, lambda: self.hands_free and self.t_down == started
+                            and self._auto_stop()).start()
+            return
         self.recording = False
+        if not stopping_hands_free and now - self.t_down < 0.3:
+            # A quick tap (maybe the first of a double-tap): nothing to type.
+            self.last_tap_up = now
+            self.rec.end()
+            if not self.cfg["keep_mic_ready"]:
+                self.rec.close()
+            self.set_state("idle")
+            return
         self.t_up = time.time()
         audio = self.rec.end()
         if not self.cfg["keep_mic_ready"]:
@@ -1266,18 +1489,36 @@ class App:
         self.set_state("busy")
         threading.Thread(target=self.finish, args=(audio,), daemon=True).start()
 
+    def _auto_stop(self):
+        log.info("hands-free stopped after %d s", HANDS_FREE_MAX)
+        self.hands_free = False
+        self.stop_on_up = True
+        self.on_up()
+
     def finish(self, audio):
         try:
             t = time.time()
             audio = trim_silence(audio)
-            fn = transcribe_cloud if self.cfg["engine"] == "cloud" else transcribe_offline
-            text = fn(audio, self.cfg)
+            used_offline = False
+            if self.cfg["engine"] == "cloud":
+                try:
+                    text = transcribe_cloud(audio, self.cfg)
+                except Exception as e:
+                    if not (is_connection_problem(e) and self.cfg["offline_backup"] and offline_available()):
+                        raise
+                    log.info("no internet: using the offline backup")
+                    self.icon.notify("No internet, so I'm using the offline backup (a bit slower).", APP_NAME)
+                    text = transcribe_offline(audio, self.cfg)
+                    used_offline = True
+            else:
+                text = transcribe_offline(audio, self.cfg)
             t_text = time.time()
             raw_len = len(text)
-            if text and self.cfg["tidy"] and self.cfg["engine"] == "cloud":
+            if text and self.cfg["tidy"] and self.cfg["engine"] == "cloud" and not used_offline:
                 text = tidy_text(text, self.cfg)
             t_tidy = time.time()
             if text:
+                add_history(text)
                 insert_text(text + (" " if self.cfg["add_space"] else ""), self.target, self.cfg["insert"])
             log.info("timing: audio %.1fs | speech-to-text %d ms | tidy %d ms (%d->%d chars) | "
                      "release-to-text %d ms", len(audio) / SAMPLE_RATE, (t_text - t) * 1000,
@@ -1325,6 +1566,22 @@ class App:
         preload_sounds(self.cfg)
         self.ui.put(self.overlay.prepare)
         threading.Thread(target=warm_up, args=(self.cfg["groq_api_key"],), daemon=True).start()
+        if self.cfg["offline_backup"] and offline_available():
+            # Get the offline backup ready while the internet works (downloads ~140 MB the first time).
+            threading.Thread(target=self._prepare_offline, daemon=True).start()
+
+    def _prepare_offline(self):
+        try:
+            load_offline_model(self.cfg)
+            log.info("offline backup ready")
+        except Exception:
+            log.exception("offline backup not ready")
+
+    def update_loop(self):
+        while True:
+            if self.cfg.get("auto_update"):
+                self.update_check()
+            time.sleep(24 * 3600)
 
     def quit(self, *_):
         log.info("quit")
@@ -1341,6 +1598,7 @@ class App:
         self.bind_hotkey()
         self.apply_settings()
         self.icon.run_detached()
+        threading.Timer(60, lambda: threading.Thread(target=self.update_loop, daemon=True).start()).start()
         self.root.after(300, self.give_focus_back)
         if self.cfg["engine"] == "cloud" and not self.cfg["groq_api_key"]:
             self.root.after(1500, lambda: SettingsWindow(self))
