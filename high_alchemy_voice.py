@@ -18,6 +18,8 @@ import logging
 import os
 import queue
 import ctypes
+import difflib
+import re
 import sys
 import threading
 import time
@@ -39,7 +41,7 @@ from pystray import Menu, MenuItem as Item
 from logo_data import LOGO_B64
 
 APP_NAME = "High Alchemy Voice"
-VERSION = "3.1"
+VERSION = "3.2"
 SAMPLE_RATE = 16000
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", "."), "HighAlchemyVoice")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
@@ -51,6 +53,8 @@ TIDY_MODEL = "llama-3.1-8b-instant"
 USAGE_PATH = os.path.join(CONFIG_DIR, "usage.json")
 HISTORY_PATH = os.path.join(CONFIG_DIR, "history.json")
 HISTORY_SIZE = 20
+LEARN_PATH = os.path.join(CONFIG_DIR, "learned.json")   # what the app has learned about how you speak
+TARGET_LEVEL = 0.06                                      # how loud we'd like your voice to arrive
 UPDATE_REPO = "H1ghAlchemy/voice-typer"            # GitHub releases are checked here for updates
 DOUBLE_TAP_GAP = 0.4                               # seconds between taps for hands-free mode
 HANDS_FREE_MAX = 300                               # hands-free stops by itself after 5 minutes
@@ -111,6 +115,7 @@ DEFAULT_CONFIG = {
     "tidy": True,                 # clean up grammar/punctuation with a fast Groq model
     "keep_mic_ready": True,       # keep the mic open so recording starts instantly
     "vocabulary": ["High Alchemy", "Claude", "Groq"],   # add your own names in Settings
+    "learn": True,                # learn your fixes, common words, style and voice level
     "hands_free": True,           # double-tap the talk key to keep listening without holding it
     "offline_backup": True,       # if the internet drops, turn speech into text on this PC
     "auto_update": True,          # check GitHub for a newer version once a day
@@ -376,6 +381,139 @@ def usage_summary(u=None):
     return parts, worst, month_value
 
 
+# ---------------------------------------------------------------- learning how you speak
+_learn_lock = threading.Lock()
+COMMON = set("""I I'm I'll I've I'd The A An And But So Or If Then This That These Those It It's
+We You He She They My Our Your Hi Hello Yes No Okay OK Ok Thanks Thank Please Also Just What When
+Where Why How Who Can Could Would Should Will Do Does Did Is Are Was Were Let Lets Let's Monday
+Tuesday Wednesday Thursday Friday Saturday Sunday""".split())
+
+
+def load_learned():
+    try:
+        with open(LEARN_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        d = {}
+    d.setdefault("fixes", {})        # "raisa" -> "Raissa"
+    d.setdefault("counts", {})       # how often each name-like word was used
+    d.setdefault("words", [])        # words learned automatically
+    d.setdefault("levels", [])       # how loud your voice usually arrives (before sensitivity)
+    return d
+
+
+def save_learned(d):
+    try:
+        with open(LEARN_PATH, "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=1)
+    except Exception:
+        log.exception("could not save learned.json")
+
+
+def forget_learned():
+    with _learn_lock:
+        try:
+            os.remove(LEARN_PATH)
+        except FileNotFoundError:
+            pass
+
+
+def known_words(cfg):
+    """Your word list plus words learned from your fixes and your speech."""
+    words = [w.strip() for w in cfg.get("vocabulary", []) if w.strip()]
+    if cfg.get("learn"):
+        d = load_learned()
+        words += list(dict.fromkeys(list(d["fixes"].values()) + d["words"]))
+    seen, out = set(), []
+    for w in words:
+        if w.lower() not in seen:
+            seen.add(w.lower())
+            out.append(w)
+    return out[:60]
+
+
+def recent_examples(n=2, limit=200):
+    return [h["text"][:limit] for h in load_history()[:n]]
+
+
+def apply_fixes(text, cfg):
+    """Swap words you corrected before for the way you want them."""
+    if not cfg.get("learn") or not text:
+        return text
+    for wrong, right in sorted(load_learned()["fixes"].items(), key=lambda kv: -len(kv[0])):
+        text = re.sub(r"(?<!\w)" + re.escape(wrong) + r"(?!\w)", right, text, flags=re.IGNORECASE)
+    return text
+
+
+def learn_from_text(text):
+    """Count name-like words (capitalised, not starting a sentence). Used 3 times = learned."""
+    tokens = re.findall(r"[\w'&.-]+|[.!?]", text)
+    with _learn_lock:
+        d = load_learned()
+        start = True
+        for tok in tokens:
+            if tok in ".!?":
+                start = True
+                continue
+            word = tok.strip(".'-")
+            if (not start and len(word) >= 3 and word[0].isupper() and word not in COMMON) \
+                    or (any(c.isdigit() for c in word) and any(c.isalpha() for c in word)):
+                d["counts"][word] = d["counts"].get(word, 0) + 1
+                if d["counts"][word] >= 3 and word not in d["words"]:
+                    d["words"] = (d["words"] + [word])[-30:]
+                    log.info("learned a new word")
+            start = False
+        if len(d["counts"]) > 500:
+            d["counts"] = dict(sorted(d["counts"].items(), key=lambda kv: -kv[1])[:300])
+        save_learned(d)
+
+
+def learn_from_fix(old, new):
+    """Compare what was typed with your corrected version and remember each changed phrase."""
+    a, b = old.split(), new.split()
+    learned = 0
+    with _learn_lock:
+        d = load_learned()
+        for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b).get_opcodes():
+            if op != "replace" or i2 - i1 > 3 or j2 - j1 > 3:
+                continue
+            wrong = " ".join(a[i1:i2]).strip(".,!?;:\"'")
+            right = " ".join(b[j1:j2]).strip(".,!?;:\"'")
+            if wrong and right and wrong != right and len(wrong) >= 2:
+                d["fixes"][wrong.lower()] = right
+                learned += 1
+        if len(d["fixes"]) > 200:
+            d["fixes"] = dict(list(d["fixes"].items())[-200:])
+        save_learned(d)
+    return learned
+
+
+def learn_level(raw_level):
+    with _learn_lock:
+        d = load_learned()
+        d["levels"] = (d["levels"] + [round(raw_level, 5)])[-20:]
+        save_learned(d)
+
+
+def voice_gain(cfg):
+    """Mic sensitivity, nudged so your usual speaking volume arrives at a good level."""
+    sens = cfg["sensitivity"]
+    if not cfg.get("learn"):
+        return sens
+    levels = load_learned()["levels"]
+    if len(levels) < 5:
+        return sens
+    usual = float(np.median(levels)) * sens
+    if usual <= 0:
+        return sens
+    return sens * min(2.5, max(0.6, TARGET_LEVEL / usual))
+
+
+def learned_summary():
+    d = load_learned()
+    return f"{len(d['fixes'])} fixes, {len(d['words'])} words learned, {len(d['levels'])} voice samples"
+
+
 # ---------------------------------------------------------------- history
 def load_history():
     try:
@@ -461,10 +599,14 @@ def warm_up(key):
 
 def transcribe_cloud(audio, cfg):
     data = {"model": "whisper-large-v3-turbo", "response_format": "json", "temperature": "0"}
-    words = [w.strip() for w in cfg.get("vocabulary", []) if w.strip()]
-    if words:
+    words = known_words(cfg)
+    prompt = ("Names: " + ", ".join(words) + ". ")[:400] if words else ""
+    if cfg.get("learn"):
+        # Your recent dictations show Whisper your usual style and punctuation.
+        prompt += " ".join(recent_examples(2, 150))
+    if prompt.strip():
         # A short "prompt" of names makes Whisper much more likely to spell them right.
-        data["prompt"] = ("Names: " + ", ".join(words))[:600]
+        data["prompt"] = prompt[:600]
     if cfg["language"]:
         data["language"] = cfg["language"]
     r = _http.post(GROQ_URL, timeout=30, data=data,
@@ -501,7 +643,7 @@ def load_offline_model(cfg):
 
 def transcribe_offline(audio, cfg):
     model = load_offline_model(cfg)
-    words = [w.strip() for w in cfg.get("vocabulary", []) if w.strip()]
+    words = known_words(cfg)
     segs, _ = model.transcribe(audio, language=cfg["language"] or None, beam_size=1, vad_filter=True,
                                initial_prompt=("Names: " + ", ".join(words)) if words else None)
     return " ".join(s.text.strip() for s in segs).strip()
@@ -524,8 +666,13 @@ def tidy_text(text, cfg):
     if not text or len(text) < 3:
         return text
     try:
-        words = [w.strip() for w in cfg.get("vocabulary", []) if w.strip()]
+        words = known_words(cfg)
         system = TIDY_PROMPT + (" Spell these names exactly like this: " + ", ".join(words) + "." if words else "")
+        if cfg.get("learn"):
+            examples = recent_examples(3, 200)
+            if examples:
+                system += (" For style only (punctuation, capitals, tone), here is how this person usually "
+                           "writes. Do not copy these words: " + " | ".join(examples))
         r = _http.post(GROQ_CHAT_URL, timeout=3,
                        headers={"Authorization": f"Bearer {cfg['groq_api_key']}"},
                        json={"model": TIDY_MODEL, "temperature": 0,
@@ -940,6 +1087,53 @@ class Overlay:
 
 
 # ---------------------------------------------------------------- settings window
+class FixWindow:
+    """Correct the last dictation once; the app remembers the fix for next time."""
+
+    def __init__(self, app):
+        h = load_history()
+        if not h:
+            app.icon.notify("Nothing to fix yet. Dictate something first.", APP_NAME)
+            return
+        self.app, self.old = app, h[0]["text"]
+        w = self.w = tk.Toplevel(app.root)
+        w.title("Fix last dictation")
+        w.attributes("-topmost", True)
+        f = ttk.Frame(w, padding=14)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="Correct any words below, then press Save.\n"
+                          "I'll remember each fix and get it right next time.").pack(anchor="w")
+        self.box = tk.Text(f, width=60, height=6, wrap="word", font=("Segoe UI", 10))
+        self.box.insert("1.0", self.old)
+        self.box.pack(fill="both", expand=True, pady=8)
+        b = ttk.Frame(f)
+        b.pack(anchor="e")
+        ttk.Button(b, text="Cancel", command=w.destroy).pack(side="left", padx=4)
+        ttk.Button(b, text="Save", command=self.save).pack(side="left", padx=4)
+        w.update_idletasks()
+        sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
+        w.geometry(f"+{(sw - w.winfo_width()) // 2}+{(sh - w.winfo_height()) // 3}")
+        w.focus_force()
+        self.box.focus_set()
+
+    def save(self):
+        new = " ".join(self.box.get("1.0", "end").split())
+        n = learn_from_fix(self.old, new) if new and new != self.old else 0
+        if new:
+            pyperclip.copy(new)
+            h = load_history()
+            if h:
+                h[0]["text"] = new
+                try:
+                    with open(HISTORY_PATH, "w", encoding="utf-8") as f:
+                        json.dump(h, f, indent=1)
+                except Exception:
+                    pass
+        self.w.destroy()
+        self.app.icon.notify((f"Learned {n} fix{'es' if n != 1 else ''}. " if n else "")
+                             + "The corrected text is on your clipboard (Ctrl+V).", APP_NAME)
+
+
 class SettingsWindow:
     def __init__(self, app):
         self.app = app
@@ -1133,6 +1327,20 @@ class SettingsWindow:
         ttk.Checkbutton(f, text="Start with Windows", variable=self.auto) \
             .grid(row=row, column=0, columnspan=3, sticky="w")
         row += 1
+        self.learn = tk.BooleanVar(value=cfg["learn"])
+        ttk.Checkbutton(f, text="Learn how I speak (my fixes, common words, style, voice level)",
+                        variable=self.learn).grid(row=row, column=0, columnspan=3, sticky="w")
+        row += 1
+        lf = ttk.Frame(f)
+        lf.grid(row=row, column=0, columnspan=3, sticky="w")
+        self.learn_lbl = ttk.Label(lf, text="Learned so far: " + learned_summary(), foreground="#888")
+        self.learn_lbl.pack(side="left")
+
+        def forget():
+            forget_learned()
+            self.learn_lbl.config(text="Learned so far: nothing (forgotten)")
+        ttk.Button(lf, text="Forget what you learned", command=forget).pack(side="left", padx=8)
+        row += 1
         self.backup = tk.BooleanVar(value=cfg["offline_backup"])
         ttk.Checkbutton(f, text="Offline backup when the internet drops (downloads 140 MB once)"
                         + ("" if offline_available() else " - not included in this build"),
@@ -1219,6 +1427,7 @@ class SettingsWindow:
         cfg["insert"] = INSERT_MODES[self.insert.get()]
         cfg["tidy"] = self.tidy.get()
         cfg["hands_free"] = self.hf.get()
+        cfg["learn"] = self.learn.get()
         cfg["vocabulary"] = [w.strip() for w in self.vocab.get("1.0", "end").splitlines() if w.strip()][:40]
         cfg["offline_backup"] = self.backup.get()
         cfg["auto_update"] = self.autoupd.get()
@@ -1276,6 +1485,7 @@ class App:
             Item(lambda _: self.usage_line(), None, enabled=False),
             Menu.SEPARATOR,
             Item("Recent dictations", Menu(self.history_items)),
+            Item("Fix last dictation...", lambda *_: self.ui.put(lambda: FixWindow(self))),
             Item("Pause", lambda *_: self.toggle_pause(), checked=lambda _: self.cfg["paused"]),
             Item("Check for updates", lambda *_: threading.Thread(
                 target=self.update_check, args=(True,), daemon=True).start()),
@@ -1434,7 +1644,7 @@ class App:
         self.target = typing_target()   # where the words should go (never our own hidden window)
         try:
             self.rec.open(self.cfg["mic_device"])      # instant if the mic is kept ready
-            self.rec.begin(self.cfg["sensitivity"])
+            self.rec.begin(voice_gain(self.cfg))
         except Exception as e:
             log.exception("mic start failed")
             self.recording = False
@@ -1499,6 +1709,8 @@ class App:
         try:
             t = time.time()
             audio = trim_silence(audio)
+            if self.cfg["learn"] and len(audio) > SAMPLE_RATE * 0.5 and self.rec.gain > 0:
+                learn_level(float(np.sqrt(np.mean(audio ** 2))) / self.rec.gain)
             used_offline = False
             if self.cfg["engine"] == "cloud":
                 try:
@@ -1517,8 +1729,11 @@ class App:
             if text and self.cfg["tidy"] and self.cfg["engine"] == "cloud" and not used_offline:
                 text = tidy_text(text, self.cfg)
             t_tidy = time.time()
+            text = apply_fixes(text, self.cfg)
             if text:
                 add_history(text)
+                if self.cfg["learn"]:
+                    learn_from_text(text)
                 insert_text(text + (" " if self.cfg["add_space"] else ""), self.target, self.cfg["insert"])
             log.info("timing: audio %.1fs | speech-to-text %d ms | tidy %d ms (%d->%d chars) | "
                      "release-to-text %d ms", len(audio) / SAMPLE_RATE, (t_text - t) * 1000,
