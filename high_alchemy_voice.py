@@ -49,7 +49,9 @@ LOG_PATH = os.path.join(CONFIG_DIR, "log.txt")
 GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
-TIDY_MODEL = "llama-3.1-8b-instant"
+# Groq retires models from time to time, so try these in order and remember the first that works.
+TIDY_MODELS = ["openai/gpt-oss-20b", "llama-3.1-8b-instant", "openai/gpt-oss-120b"]
+_tidy_model = None
 USAGE_PATH = os.path.join(CONFIG_DIR, "usage.json")
 HISTORY_PATH = os.path.join(CONFIG_DIR, "history.json")
 HISTORY_SIZE = 20
@@ -673,12 +675,22 @@ def tidy_text(text, cfg):
             if examples:
                 system += (" For style only (punctuation, capitals, tone), here is how this person usually "
                            "writes. Do not copy these words: " + " | ".join(examples))
-        r = _http.post(GROQ_CHAT_URL, timeout=3,
-                       headers={"Authorization": f"Bearer {cfg['groq_api_key']}"},
-                       json={"model": TIDY_MODEL, "temperature": 0,
-                             "max_tokens": max(64, len(text) // 2),
-                             "messages": [{"role": "system", "content": system},
-                                          {"role": "user", "content": f"<dictation>{text}</dictation>"}]})
+        global _tidy_model
+        models = ([_tidy_model] if _tidy_model else []) + [m for m in TIDY_MODELS if m != _tidy_model]
+        for model in models:
+            payload = {"model": model, "temperature": 0, "max_tokens": max(256, len(text) * 2),
+                       "messages": [{"role": "system", "content": system},
+                                    {"role": "user", "content": f"<dictation>{text}</dictation>"}]}
+            if model.startswith("openai/gpt-oss"):
+                payload["reasoning_effort"] = "low"        # keep it quick
+            r = _http.post(GROQ_CHAT_URL, timeout=3,
+                           headers={"Authorization": f"Bearer {cfg['groq_api_key']}"}, json=payload)
+            gone = r.status_code == 404 or (r.status_code == 400 and "model" in r.text.lower())
+            if gone:
+                log.info("tidy model %s not available, trying the next one", model)
+                continue
+            _tidy_model = model
+            break
         r.raise_for_status()
         body = r.json()
         record_usage("tidy", tokens=int(body.get("usage", {}).get("total_tokens", 0)), headers=r.headers)
@@ -1504,10 +1516,13 @@ class App:
             text = entry["text"]
             short = text if len(text) <= 48 else text[:45] + "..."
 
-            def copy(_icon=None, _item=None, text=text):
-                pyperclip.copy(text)
-                self.icon.notify("Copied. Press Ctrl+V to paste it.", APP_NAME)
-            yield Item(f"{entry['t']}  {short}", copy)
+            def make_copy(text):
+                # pystray only accepts actions with at most 2 parameters (icon, item)
+                def copy(_icon, _item):
+                    pyperclip.copy(text)
+                    self.icon.notify("Copied. Press Ctrl+V to paste it.", APP_NAME)
+                return copy
+            yield Item(f"{entry['t']}  {short}", make_copy(text))
 
     def update_check(self, by_hand=False):
         try:
