@@ -41,7 +41,7 @@ from pystray import Menu, MenuItem as Item
 from logo_data import LOGO_B64
 
 APP_NAME = "High Alchemy Voice"
-VERSION = "3.2"
+VERSION = "3.3"
 SAMPLE_RATE = 16000
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", "."), "HighAlchemyVoice")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
@@ -1217,17 +1217,30 @@ class SettingsWindow:
         w = tk.Toplevel(root)
         app.settings_win = w
         w.title(f"{APP_NAME} - Settings")
-        w.resizable(False, False)
+        w.resizable(True, True)
+        w.minsize(460, 360)
         w.attributes("-topmost", True)
+        self.w = w
         try:
             from PIL import ImageTk
             self._icon = ImageTk.PhotoImage(load_logo(32))
             w.iconphoto(False, self._icon)
         except Exception:
             pass
-        f = ttk.Frame(w, padding=16)
-        f.pack(fill="both", expand=True)
+        outer = ttk.Frame(w, padding=12)
+        outer.pack(fill="both", expand=True)
+        tabs = ttk.Notebook(outer)
+        tabs.pack(fill="both", expand=True)
+        f = None
         row = 0
+
+        def tab(name):
+            """Start a new tab; the settings below it go on that tab."""
+            nonlocal f, row
+            f = ttk.Frame(tabs, padding=14)
+            f.columnconfigure(2, weight=1)
+            tabs.add(f, text=name)
+            row = 0
 
         def section(text):
             nonlocal row
@@ -1242,7 +1255,7 @@ class SettingsWindow:
             return next((k for k, val in d.items() if val == v), default)
 
         # --- talking
-        section("Talking")
+        tab("  Talking  ")
         label("Hold this key to talk")
         self.hotkey = tk.StringVar(value=rev(HOTKEYS, cfg["hotkey"], "Right Alt"))
         ttk.Combobox(f, textvariable=self.hotkey, values=list(HOTKEYS), state="readonly", width=24) \
@@ -1282,9 +1295,21 @@ class SettingsWindow:
         ttk.Combobox(f, textvariable=self.lang, values=list(LANGS), state="readonly", width=24) \
             .grid(row=row, column=1, sticky="w")
         row += 1
+        row += 1
+        self.hf = tk.BooleanVar(value=cfg["hands_free"])
+        ttk.Checkbutton(f, text="Hands-free: double-tap the talk key to keep listening (tap again to stop)",
+                        variable=self.hf).grid(row=row, column=0, columnspan=3, sticky="w")
+        row += 1
+        ttk.Label(f, text="Tip: press Esc while talking to cancel.", foreground="#888") \
+            .grid(row=row, column=0, columnspan=3, sticky="w")
+        row += 1
+        self.mic_ready = tk.BooleanVar(value=cfg["keep_mic_ready"])
+        ttk.Checkbutton(f, text="Keep microphone ready (starts recording instantly)", variable=self.mic_ready) \
+            .grid(row=row, column=0, columnspan=3, sticky="w")
+        row += 1
 
         # --- look and sound
-        section("Look and sound")
+        tab("  Look and sound  ")
         label("While listening, show")
         self.cue = tk.StringVar(value=rev(CUES, cfg["cue"], "Heartbeat line"))
         ttk.Combobox(f, textvariable=self.cue, values=list(CUES), state="readonly", width=24) \
@@ -1320,7 +1345,7 @@ class SettingsWindow:
         ttk.Label(f, textvariable=self.start_file_label, width=26).grid(row=row, column=1, sticky="w")
 
         def browse_start_file():
-            p = filedialog.askopenfilename(parent=self.win, title="Choose a start sound",
+            p = filedialog.askopenfilename(parent=self.w, title="Choose a start sound",
                                            filetypes=[("Sound files", "*.mp3 *.wav"), ("All files", "*.*")])
             if p:
                 self.start_file.set(os.path.normpath(p))
@@ -1336,6 +1361,8 @@ class SettingsWindow:
         ttk.Scale(f, from_=0, to=100, variable=self.volume, length=180) \
             .grid(row=row, column=1, sticky="w")
         row += 1
+        # --- words
+        tab("  Words  ")
         label("How to put text in")
         self.insert = tk.StringVar(value=rev(INSERT_MODES, cfg["insert"], "Paste (instant)"))
         ttk.Combobox(f, textvariable=self.insert, values=list(INSERT_MODES), state="readonly", width=24) \
@@ -1345,29 +1372,34 @@ class SettingsWindow:
         ttk.Checkbutton(f, text="Add a space after each sentence", variable=self.space) \
             .grid(row=row, column=0, columnspan=3, sticky="w")
         row += 1
-        self.hf = tk.BooleanVar(value=cfg["hands_free"])
-        ttk.Checkbutton(f, text="Hands-free: double-tap the talk key to keep listening (tap again to stop)",
-                        variable=self.hf).grid(row=row, column=0, columnspan=3, sticky="w")
-        row += 1
-        ttk.Label(f, text="Tip: press Esc while talking to cancel.", foreground="#888") \
-            .grid(row=row, column=0, columnspan=3, sticky="w")
-        row += 1
         label("Words to spell right\n(one per line)")
-        self.vocab = tk.Text(f, width=34, height=4, font=("Segoe UI", 9))
+        self.vocab = tk.Text(f, width=34, height=6, font=("Segoe UI", 9))
         self.vocab.insert("1.0", "\n".join(cfg.get("vocabulary", [])))
-        self.vocab.grid(row=row, column=1, columnspan=2, sticky="w", pady=3)
+        self.vocab.grid(row=row, column=1, columnspan=2, sticky="nsew", pady=3)
+        f.rowconfigure(row, weight=1)
         row += 1
         self.tidy = tk.BooleanVar(value=cfg["tidy"])
         ttk.Checkbutton(f, text="Tidy up my words (grammar and punctuation)", variable=self.tidy) \
             .grid(row=row, column=0, columnspan=3, sticky="w")
         row += 1
-        self.mic_ready = tk.BooleanVar(value=cfg["keep_mic_ready"])
-        ttk.Checkbutton(f, text="Keep microphone ready (starts recording instantly)", variable=self.mic_ready) \
-            .grid(row=row, column=0, columnspan=3, sticky="w")
+        self.learn = tk.BooleanVar(value=cfg["learn"])
+        ttk.Checkbutton(f, text="Learn how I speak (my fixes, common words, style, voice level)",
+                        variable=self.learn).grid(row=row, column=0, columnspan=3, sticky="w")
+        row += 1
+        lf = ttk.Frame(f)
+        lf.grid(row=row, column=0, columnspan=3, sticky="w")
+        self.learn_lbl = ttk.Label(lf, text="Learned so far: " + learned_summary(), foreground="#888")
+        self.learn_lbl.pack(side="left")
+
+        def forget():
+            forget_learned()
+            self.learn_lbl.config(text="Learned so far: nothing (forgotten)")
+        ttk.Button(lf, text="Forget what you learned", command=forget).pack(side="left", padx=8)
         row += 1
 
         # --- usage
-        section("Usage (Groq free plan: you are never charged)")
+        tab("  Usage  ")
+        section("Groq free plan: you are never charged")
         parts, worst, month_value = usage_summary()
         for name, (used, lim) in parts.items():
             label(name)
@@ -1385,6 +1417,7 @@ class SettingsWindow:
         row += 1
 
         # --- account
+        tab("  Account  ")
         section("Groq key and startup")
         label("Groq API key")
         self.key = tk.StringVar(value=cfg["groq_api_key"])
@@ -1397,20 +1430,6 @@ class SettingsWindow:
         self.auto = tk.BooleanVar(value=get_autostart())
         ttk.Checkbutton(f, text="Start with Windows", variable=self.auto) \
             .grid(row=row, column=0, columnspan=3, sticky="w")
-        row += 1
-        self.learn = tk.BooleanVar(value=cfg["learn"])
-        ttk.Checkbutton(f, text="Learn how I speak (my fixes, common words, style, voice level)",
-                        variable=self.learn).grid(row=row, column=0, columnspan=3, sticky="w")
-        row += 1
-        lf = ttk.Frame(f)
-        lf.grid(row=row, column=0, columnspan=3, sticky="w")
-        self.learn_lbl = ttk.Label(lf, text="Learned so far: " + learned_summary(), foreground="#888")
-        self.learn_lbl.pack(side="left")
-
-        def forget():
-            forget_learned()
-            self.learn_lbl.config(text="Learned so far: nothing (forgotten)")
-        ttk.Button(lf, text="Forget what you learned", command=forget).pack(side="left", padx=8)
         row += 1
         self.backup = tk.BooleanVar(value=cfg["offline_backup"])
         ttk.Checkbutton(f, text="Offline backup when the internet drops (downloads 140 MB once)"
@@ -1426,18 +1445,17 @@ class SettingsWindow:
             .grid(row=row, column=0, columnspan=3, sticky="w")
         row += 1
 
-        b = ttk.Frame(f)
-        b.grid(row=row, column=0, columnspan=3, sticky="e", pady=(14, 0))
-        ttk.Button(b, text="Open log", command=lambda: os.startfile(LOG_PATH)).pack(side="left", padx=4)
-        ttk.Button(b, text="Cancel", command=w.destroy).pack(side="left", padx=4)
-        ttk.Button(b, text="Save", command=self.save).pack(side="left", padx=4)
-        ttk.Label(f, text=f"v{VERSION}", foreground="#888").grid(row=row, column=0, sticky="w", pady=(14, 0))
+        bar = ttk.Frame(outer)
+        bar.pack(fill="x", pady=(10, 0))
+        ttk.Label(bar, text=f"v{VERSION}", foreground="#888").pack(side="left")
+        ttk.Button(bar, text="Save", command=self.save).pack(side="right", padx=4)
+        ttk.Button(bar, text="Cancel", command=w.destroy).pack(side="right", padx=4)
+        ttk.Button(bar, text="Open log", command=lambda: os.startfile(LOG_PATH)).pack(side="right", padx=4)
 
         w.update_idletasks()
         sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
         w.geometry(f"+{(sw - w.winfo_width()) // 2}+{(sh - w.winfo_height()) // 3}")
         w.focus_force()
-        self.w = w
 
     def _cut_text(self):
         v = self.cut.get()
