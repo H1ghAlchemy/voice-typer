@@ -599,10 +599,40 @@ def warm_up(key):
         log.info("warm-up failed (no internet?)")
 
 
+def whisper_prompt(words):
+    """Names as a natural sentence: Whisper copies a 'Names: ...' list into the text far more often."""
+    if not words:
+        return ""
+    names = words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+    return (names + " came up in the chat. ")[:400]
+
+
+def strip_prompt_echo(text, prompt):
+    """Whisper sometimes repeats its prompt (e.g. 'Names & Groq.') instead of, or before, what was said.
+    Drop leading sentences made only of prompt words, and drop the text if it's nothing but prompt words."""
+    if not text or not prompt:
+        return text
+    pw = set(_words(prompt)) | {"names", "name", "the", "and", "came", "up", "in", "chat"}
+    if all(w in pw for w in _words(text)):
+        log.info("dropped text that only repeated the prompt")
+        return ""
+    while True:
+        m = re.match(r"\s*([^.!?]*[.!?])\s*", text)
+        if not m:
+            break
+        first = _words(m.group(1))
+        if 2 <= len(first) <= 12 and all(w in pw for w in first) and text[m.end():].strip():
+            log.info("removed a repeated prompt sentence (%d words)", len(first))
+            text = text[m.end():]
+            continue
+        break
+    return text.strip()
+
+
 def transcribe_cloud(audio, cfg):
     data = {"model": "whisper-large-v3-turbo", "response_format": "json", "temperature": "0"}
     words = known_words(cfg)
-    prompt = ("Names: " + ", ".join(words) + ". ")[:400] if words else ""
+    prompt = whisper_prompt(words)
     if cfg.get("learn"):
         # Your recent dictations show Whisper your usual style and punctuation.
         prompt += " ".join(recent_examples(2, 150))
@@ -622,7 +652,9 @@ def transcribe_cloud(audio, cfg):
         raise RuntimeError("You've reached Groq's FREE limit for now (no charge). "
                            "It resets within the hour or tomorrow. Try again a bit later.")
     r.raise_for_status()
-    return r.json().get("text", "").strip()
+    # Check for echoes of the NAMES sentence only: the recent-dictation examples in the prompt are
+    # real things you said, and you may well say similar words again.
+    return strip_prompt_echo(r.json().get("text", "").strip(), whisper_prompt(words))
 
 
 _offline_model = None
@@ -646,9 +678,10 @@ def load_offline_model(cfg):
 def transcribe_offline(audio, cfg):
     model = load_offline_model(cfg)
     words = known_words(cfg)
+    prompt = whisper_prompt(words)
     segs, _ = model.transcribe(audio, language=cfg["language"] or None, beam_size=1, vad_filter=True,
-                               initial_prompt=("Names: " + ", ".join(words)) if words else None)
-    return " ".join(s.text.strip() for s in segs).strip()
+                               initial_prompt=prompt or None)
+    return strip_prompt_echo(" ".join(s.text.strip() for s in segs).strip(), prompt)
 
 
 def is_connection_problem(exc):
@@ -669,7 +702,8 @@ def tidy_text(text, cfg):
         return text
     try:
         words = known_words(cfg)
-        system = TIDY_PROMPT + (" Spell these names exactly like this: " + ", ".join(words) + "." if words else "")
+        system = TIDY_PROMPT + (" Reference spellings, ONLY for words that were actually said (never add "
+                                "them otherwise): " + ", ".join(words) + "." if words else "")
         if cfg.get("learn"):
             examples = recent_examples(3, 200)
             if examples:
@@ -698,11 +732,36 @@ def tidy_text(text, cfg):
         out = out.replace("<dictation>", "").replace("</dictation>", "").strip().strip('"').strip()
         if not out or not (0.6 * len(text) <= len(out) <= 1.4 * len(text) + 5):
             log.info("tidy result rejected (%d -> %d chars)", len(text), len(out))
-            return text
+            return remove_fillers(text)
+        added = added_words(text, out)
+        if len(added) > max(1, len(_words(text)) // 12):
+            # The tidy step must never put words in your mouth: keep what you actually said.
+            log.info("tidy result rejected (added %d words that weren't said)", len(added))
+            return remove_fillers(text)
         return out
     except Exception as e:
         log.info("tidy skipped: %s", str(e)[:120])
-        return text
+        return remove_fillers(text)
+
+
+_NUMBER_WORDS = {"zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
+                 "seven": "7", "eight": "8", "nine": "9", "ten": "10"}
+
+
+def _words(s):
+    return [_NUMBER_WORDS.get(w, w) for w in re.findall(r"[a-z0-9']+", s.lower())]
+
+
+def added_words(src, out):
+    """Words in the tidied text that were never said (ignores case, punctuation, 'three' vs '3')."""
+    said = set(_words(src))
+    return [w for w in _words(out) if w not in said]
+
+
+def remove_fillers(text):
+    """Cheap local clean-up: drop um/uh/erm (used when the tidy step is off, failed or was rejected)."""
+    t = re.sub(r"(?i)\b(um+|uh+|erm+|uhm+)\b[,.]?\s*", "", text).strip()
+    return t[:1].upper() + t[1:] if t else text
 
 
 def test_groq_key(key):
