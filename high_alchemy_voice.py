@@ -1,4 +1,4 @@
-"""
+﻿"""
 High Alchemy Voice v2 - a small Windows tray app.
 Hold Right Alt, speak, let go: your words are typed wherever the cursor is.
 
@@ -41,7 +41,7 @@ from pystray import Menu, MenuItem as Item
 from logo_data import LOGO_B64
 
 APP_NAME = "High Alchemy Voice"
-VERSION = "3.3"
+VERSION = "3.3.1"
 SAMPLE_RATE = 16000
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", "."), "HighAlchemyVoice")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
@@ -1421,7 +1421,7 @@ class SettingsWindow:
         section("Groq key and startup")
         label("Groq API key")
         self.key = tk.StringVar(value=cfg["groq_api_key"])
-        ttk.Entry(f, textvariable=self.key, show="•", width=34).grid(row=row, column=1, sticky="w")
+        ttk.Entry(f, textvariable=self.key, show="â€¢", width=34).grid(row=row, column=1, sticky="w")
         ttk.Button(f, text="Test key", command=self.key_test).grid(row=row, column=2, sticky="w")
         row += 1
         self.key_msg = ttk.Label(f, text="")
@@ -1446,7 +1446,8 @@ class SettingsWindow:
         row += 1
 
         bar = ttk.Frame(outer)
-        bar.pack(fill="x", pady=(10, 0))
+        # Packed at the bottom BEFORE the tabs, so Save/Cancel stay visible when the window is made small.
+        bar.pack(side="bottom", fill="x", pady=(10, 0), before=tabs)
         ttk.Label(bar, text=f"v{VERSION}", foreground="#888").pack(side="left")
         ttk.Button(bar, text="Save", command=self.save).pack(side="right", padx=4)
         ttk.Button(bar, text="Cancel", command=w.destroy).pack(side="right", padx=4)
@@ -1496,7 +1497,7 @@ class SettingsWindow:
 
         def run():
             ok, msg = test_groq_key(key)
-            self.app.ui.put(lambda: self.key_msg.config(text=("✓ " if ok else "✗ ") + msg))
+            self.app.ui.put(lambda: self.key_msg.config(text=("âœ“ " if ok else "âœ— ") + msg))
         threading.Thread(target=run, daemon=True).start()
 
     def save(self):
