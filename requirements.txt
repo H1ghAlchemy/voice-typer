@@ -5,5 +5,5 @@ pystray
 requests
 sounddevice
 Pillow
-# optional, only for the offline engine:
-# faster-whisper
+# offline backup (used when the internet drops):
+faster-whisper

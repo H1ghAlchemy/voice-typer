@@ -1,0 +1,47 @@
+name: Build and release
+
+# Every push to main builds HighAlchemyVoice.exe on Windows and publishes it as a
+# GitHub release named after VERSION in high_alchemy_voice.py. The app checks this
+# release once a day and updates itself.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Read version
+        id: v
+        shell: bash
+        run: echo "version=v$(sed -n 's/^VERSION = \"\(.*\)\"/\1/p' high_alchemy_voice.py)" >> "$GITHUB_OUTPUT"
+      - name: Skip if this version is already released
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/${{ github.repository }}/releases/tags/${{ steps.v.outputs.version }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build exe
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          pip install -r requirements.txt pyinstaller
+          pyinstaller --onefile --noconsole --name HighAlchemyVoice --icon assets\logo.ico --collect-all faster_whisper --collect-all ctranslate2 high_alchemy_voice.py
+      - name: Publish release
+        if: steps.check.outputs.exists == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ steps.v.outputs.version }}" dist/HighAlchemyVoice.exe --title "High Alchemy Voice ${{ steps.v.outputs.version }}" --notes "Automatic build from main."
