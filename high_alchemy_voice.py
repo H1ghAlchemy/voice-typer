@@ -25,7 +25,7 @@ import tkinter as tk
 import wave
 import winsound
 from logging.handlers import RotatingFileHandler
-from tkinter import ttk
+from tkinter import filedialog, ttk
 
 import keyboard
 import numpy as np
@@ -84,6 +84,7 @@ DEFAULT_CONFIG = {
     "cue_position": "bottom",     # "bottom" or "top"
     "sound": "retro",             # retro / sparkle / chime / bubble / click / off
     "volume": 0.35,               # 0.0 .. 1.0
+    "start_sound_file": "",       # optional .mp3/.wav played when you start talking ("" = built-in)
     "add_space": True,
     "insert": "type",             # "type" (keystrokes, works everywhere) or "paste" (clipboard)
     "language": "en",
@@ -396,6 +397,44 @@ def make_sound(kind, start):
     return (sig * amp).astype(np.float32)
 
 
+_mci_queue = queue.Queue()
+_mci_thread = None
+CUSTOM_SOUND_GAIN = 1.0       # custom files play at the Volume slider level times this
+
+
+def _mci_worker():
+    """One thread owns the Windows MCI player (MCI devices belong to the thread that opens them)."""
+    mci = ctypes.windll.winmm.mciSendStringW
+    opened = False
+    while True:
+        path, volume = _mci_queue.get()
+        try:
+            if opened:
+                mci("close hav_start", None, 0, None)
+                opened = False
+            err = mci(f'open "{path}" type mpegvideo alias hav_start', None, 0, None)
+            if err:
+                log.warning("could not open sound file (MCI error %s)", err)
+                continue
+            opened = True
+            mci(f"setaudio hav_start volume to {int(volume * 1000)}", None, 0, None)
+            mci("play hav_start from 0", None, 0, None)       # returns at once; plays in background
+        except Exception:
+            log.exception("sound file failed")
+
+
+def play_file(path, volume):
+    """Play an .mp3/.wav file without blocking. Returns False if the file is missing."""
+    global _mci_thread
+    if not path or not os.path.isfile(path):
+        return False
+    if _mci_thread is None:
+        _mci_thread = threading.Thread(target=_mci_worker, daemon=True)
+        _mci_thread.start()
+    _mci_queue.put((path, max(0.0, min(1.0, volume * CUSTOM_SOUND_GAIN))))
+    return True
+
+
 def play_sound(kind, start, volume):
     """Play a cue without blocking. (winsound can't play memory sounds with SND_ASYNC,
     so it plays normally on a short background thread.)"""
@@ -663,6 +702,29 @@ class SettingsWindow:
                    command=lambda: play_sound(SOUNDS[self.sound.get()], True, self.volume.get() / 100)) \
             .grid(row=row, column=2, sticky="w", padx=(6, 0))
         row += 1
+        label("Start sound file")
+        self.start_file = tk.StringVar(value=cfg.get("start_sound_file", ""))
+        self.start_file_label = tk.StringVar()
+
+        def show_start_file(*_):
+            p = self.start_file.get()
+            self.start_file_label.set(os.path.basename(p) if p else "(none - uses Sound above)")
+        self.start_file.trace_add("write", show_start_file)
+        show_start_file()
+        ttk.Label(f, textvariable=self.start_file_label, width=26).grid(row=row, column=1, sticky="w")
+
+        def browse_start_file():
+            p = filedialog.askopenfilename(parent=self.win, title="Choose a start sound",
+                                           filetypes=[("Sound files", "*.mp3 *.wav"), ("All files", "*.*")])
+            if p:
+                self.start_file.set(os.path.normpath(p))
+        btns = ttk.Frame(f)
+        btns.grid(row=row, column=2, sticky="w", padx=(6, 0))
+        ttk.Button(btns, text="Browse", width=7, command=browse_start_file).pack(side="left")
+        ttk.Button(btns, text="Play", width=5,
+                   command=lambda: play_file(self.start_file.get(), self.volume.get() / 100)).pack(side="left", padx=2)
+        ttk.Button(btns, text="Clear", width=6, command=lambda: self.start_file.set("")).pack(side="left")
+        row += 1
         label("Volume")
         self.volume = tk.DoubleVar(value=cfg["volume"] * 100)
         ttk.Scale(f, from_=0, to=100, variable=self.volume, length=180) \
@@ -764,6 +826,7 @@ class SettingsWindow:
         cfg["cue_position"] = "top" if self.pos.get() == "Top" else "bottom"
         cfg["sound"] = SOUNDS[self.sound.get()]
         cfg["volume"] = round(self.volume.get() / 100, 2)
+        cfg["start_sound_file"] = self.start_file.get()
         cfg["add_space"] = self.space.get()
         cfg["insert"] = INSERT_MODES[self.insert.get()]
         cfg["groq_api_key"] = self.key.get().strip()
@@ -836,6 +899,9 @@ class App:
             self.ui.put(lambda: self.overlay.show(s))
 
     def cue_sound(self, start):
+        # Custom start sound if one is set (falls back to the built-in sound if the file is gone).
+        if start and self.cfg.get("start_sound_file") and play_file(self.cfg["start_sound_file"], self.cfg["volume"]):
+            return
         play_sound(self.cfg["sound"], start, self.cfg["volume"])
 
     # hotkey (listen only - never suppress)
